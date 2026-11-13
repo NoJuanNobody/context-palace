@@ -808,11 +808,10 @@ def sync_live_agent_sessions(lake: Any, registry: Optional[ModelContextRegistry]
     for s in live_sessions:
         prev = existing_by_id.get(s.agent_id)
         if prev and isinstance(prev.metadata, dict):
-            injected = prev.metadata.get("injected_concepts")
-            if isinstance(injected, list) and injected:
-                s.metadata["injected_concepts"] = injected
-                if isinstance(prev.metadata.get("injected_fidelity"), dict):
-                    s.metadata["injected_fidelity"] = prev.metadata["injected_fidelity"]
+            # Blocks-view state lives in session metadata; a live re-sync must not drop it.
+            for key in ("injected_concepts", "injected_fidelity", "injection_auto_pinned", "compaction_undo"):
+                if prev.metadata.get(key):
+                    s.metadata[key] = prev.metadata[key]
         if hasattr(lake, "upsert_agent_session"):
             lake.upsert_agent_session(s)
         result.append(s)
