@@ -206,3 +206,29 @@ def test_mouse_drag_released_over_empty_space_cancels(demo: dict) -> None:
     assert seen["grabbed"] is None and not seen["still_dragging"]
     for agent, injected in seen["before"].items():
         assert _injected(demo, agent) == injected
+
+
+def test_click_right_after_a_drag_is_ignored(demo: dict) -> None:
+    """A drag released over another brick may be followed by a Click there; it must not select or open it."""
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        scr: BlocksScreen = app.screen  # type: ignore[assignment]
+        ci, bi = _other_brick(scr)
+        bx, by = _brick_xy(scr, ci, bi)
+        sel_before = scr.sel
+        sx, sy = _brick_xy(scr, *sel_before)
+        await pilot.mouse_down("#blocks-lake", offset=(bx, by))
+        await _drag_to(pilot, "#blocks-lake", (sx, sy))
+        await pilot.mouse_up("#blocks-lake", offset=(sx, sy))
+        await pilot.pause()
+        seen["sel_after_drag"] = scr.sel
+        scr.action_click_block(*sel_before)  # the trailing Click a real terminal can deliver
+        await pilot.pause()
+        seen["sel"] = scr.sel
+        seen["screen"] = type(app.screen).__name__
+        seen["dragged"] = (ci, bi)
+
+    _run(demo, scenario)
+    assert seen["screen"] == "BlocksScreen"
+    assert seen["sel"] == seen["sel_after_drag"] == seen["dragged"]

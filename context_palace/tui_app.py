@@ -2008,7 +2008,10 @@ class BlocksScreen(Screen[None]):
 
     # ------------------------------------------------------------------ mouse
     def action_click_block(self, ci: int, bi: int) -> None:
-        if self._mouse_dragging:
+        import time as _time
+
+        # A drag released back over the lake can be followed by a Click on the same Static; ignore it.
+        if self._mouse_dragging or _time.monotonic() < getattr(self, "_ignore_clicks_until", 0.0):
             return
         if self.grabbed is not None:
             return
@@ -2056,7 +2059,11 @@ class BlocksScreen(Screen[None]):
                 self.render_all()
 
     def on_mouse_up(self, event: Any) -> None:
+        import time as _time
+
         was_dragging = self._mouse_dragging
+        if was_dragging:
+            self._ignore_clicks_until = _time.monotonic() + 0.4
         self._mouse_block = None
         self._mouse_dragging = False
         if not was_dragging:
