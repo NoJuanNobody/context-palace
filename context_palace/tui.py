@@ -1041,6 +1041,13 @@ class MemoryPalaceTUI:
                     injected.remove(node.canonical_name)
                 injected.insert(0, node.canonical_name)
                 sess.metadata["injected_concepts"] = injected
+                fidelity = "summary" if str(payload.get("fidelity") or "full").strip().lower() == "summary" else "full"
+                fid_map = dict(sess.metadata.get("injected_fidelity") or {})
+                if fidelity == "summary":
+                    fid_map[node.canonical_name] = "summary"
+                else:  # a full drop (re)upgrades the block to full fidelity
+                    fid_map.pop(node.canonical_name, None)
+                sess.metadata["injected_fidelity"] = fid_map
                 self.lake.upsert_agent_session(sess)
                 c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
                 short_topic = c_info["short_topic"]
@@ -1067,6 +1074,7 @@ class MemoryPalaceTUI:
                     "short_topic": short_topic,
                     "agent_id": agent_id,
                     "injected_concepts": injected,
+                    "fidelity": fidelity,
                     "capsule": cap_res.get("capsule"),
                 }
 
@@ -1143,6 +1151,8 @@ class MemoryPalaceTUI:
                 if sess is not None and isinstance(sess.metadata, dict):
                     injected = [c for c in (sess.metadata.get("injected_concepts") or []) if c != node_ref]
                     sess.metadata["injected_concepts"] = injected
+                    if isinstance(sess.metadata.get("injected_fidelity"), dict):
+                        sess.metadata["injected_fidelity"].pop(node_ref, None)
                     self.lake.upsert_agent_session(sess)
                 self.status_message = f"Removed '{node_ref}' from Window '{agent_id}' context capsule"
                 return {

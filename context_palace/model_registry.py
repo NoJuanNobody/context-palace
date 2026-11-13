@@ -811,6 +811,8 @@ def sync_live_agent_sessions(lake: Any, registry: Optional[ModelContextRegistry]
             injected = prev.metadata.get("injected_concepts")
             if isinstance(injected, list) and injected:
                 s.metadata["injected_concepts"] = injected
+                if isinstance(prev.metadata.get("injected_fidelity"), dict):
+                    s.metadata["injected_fidelity"] = prev.metadata["injected_fidelity"]
         if hasattr(lake, "upsert_agent_session"):
             lake.upsert_agent_session(s)
         result.append(s)

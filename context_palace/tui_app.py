@@ -1539,7 +1539,7 @@ BlocksScreen.theme-light .bpane Static {{
     background: {LIGHT_BG};
 }}
 #blocks-inspector {{
-    height: 5;
+    height: 6;
     border: round {DARK_INK_45};
     border-title-color: {DARK_INK_45};
     padding: 0 1;
@@ -1582,6 +1582,7 @@ class BlocksScreen(Screen[None]):
         Binding("space", "grab", "Grab", show=False),
         Binding("enter", "enter", "Open / Drop", show=False),
         Binding("i", "inject", "Inject", show=False),
+        Binding("s", "drop_summary", "Drop summary", show=False),
         Binding("p", "pin", "Pin", show=False),
         Binding("f", "filter", "Filter", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
@@ -1795,7 +1796,12 @@ class BlocksScreen(Screen[None]):
         wl = self.target_well()
         if self.grabbed is not None and wl is not None:
             line, fits = drop_preview(b, wl)
-            l3 = Text(line, style=th.s_strong if fits else Style(color=KIND_COLORS[self.theme_name]["conflict"][4], bold=True))
+            sline, _sfits = drop_preview(b, wl, "summary")
+            warn_st = Style(color=KIND_COLORS[self.theme_name]["conflict"][4], bold=True)
+            l3 = Group(
+                Text("[⏎] " + line, style=th.s_strong if fits else warn_st),
+                Text("[s] " + sline, style=th.s_ink),
+            )
         else:
             body = (b.value or b.summary or "").replace("\n", " ")
             l3 = Text(f"“{body[:400]}”" if body else "(no value)", style=th.s_ink, overflow="ellipsis", no_wrap=True)
@@ -1803,7 +1809,7 @@ class BlocksScreen(Screen[None]):
 
     def _footer(self, th: Any) -> Text:
         keys = (
-            [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("esc", "Cancel")]
+            [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("s", "Drop summary"), ("esc", "Cancel")]
             if self.grabbed is not None
             else [("space", "Grab"), ("↑↓←→", "Move"), ("⏎", "Open"), ("i", "Inject"), ("1-9", "Target"),
                   ("p", "Pin"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
@@ -1875,20 +1881,27 @@ class BlocksScreen(Screen[None]):
         b = self.grabbed or self.selected_block()
         self._drop(b, self.target_well())
 
-    def _drop(self, block: Optional[Any], well: Optional[Any]) -> None:
+    def action_drop_summary(self) -> None:
+        """`s` while carrying: drop only the block's summary (short topic + plain English). No-op otherwise."""
+        if self.grabbed is not None:
+            self._drop(self.grabbed, self.target_well(), fidelity="summary")
+
+    def _drop(self, block: Optional[Any], well: Optional[Any], fidelity: str = "full") -> None:
         if block is None or well is None:
             self.tui.status_message = "Pick a block and a target window first"
             self.render_all()
             return
         try:
             res = self.tui.execute_key_action(
-                "dnd", {"op": "lake_to_window", "node_id_or_name": block.name, "agent_id": well.agent_id}
+                "dnd",
+                {"op": "lake_to_window", "node_id_or_name": block.name, "agent_id": well.agent_id, "fidelity": fidelity},
             )
+            sfx = " (summary)" if fidelity == "summary" else ""
             self.tui.last_output = [
-                f"palace$ dnd {block.name} ──► {well.agent_id}",
-                f"  injected '{res.get('short_topic', block.name)}' into live window {well.agent_id}",
+                f"palace$ dnd {block.name} ──► {well.agent_id}{sfx}",
+                f"  injected '{res.get('short_topic', block.name)}'{sfx} into live window {well.agent_id}",
             ]
-            self.notify(f"Injected {block.name} → {well.agent_id}", timeout=3)
+            self.notify(f"Injected {block.name}{sfx} → {well.agent_id}", timeout=3)
         except Exception as exc:  # keep the screen alive on lake errors
             self.tui.status_message = f"Drop failed: {exc}"
         self.grabbed = None

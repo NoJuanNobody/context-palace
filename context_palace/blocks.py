@@ -19,6 +19,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from rich.style import Style
 from rich.text import Text
 
+from context_palace.summarizer import summarize_concept
+
 # --------------------------------------------------------------------------- kinds
 # The lake's categories collapse into five block kinds (what sort of thought it is).
 KIND_OF_CATEGORY: Dict[str, str] = {
@@ -113,6 +115,7 @@ class Block:
     hot: bool
     value: str = ""
     summary: str = ""
+    summary_tokens: int = 0     # footprint of a summary-only drop (short_topic + plain_english)
 
     @property
     def width(self) -> int:
@@ -135,6 +138,7 @@ class Well:
     used: int
     max_tokens: int
     injected: List[str] = field(default_factory=list)
+    fidelity: Dict[str, str] = field(default_factory=dict)   # canonical name -> "summary" (absent = full)
 
     @property
     def pct(self) -> float:
@@ -163,6 +167,7 @@ def build_blocks(
         text = " ".join(x for x in (n.canonical_name, n.active_value, getattr(n, "summary", "")) if x)
         updated = float(n.updated_at or n.created_at or 0.0)
         hot = bool(n.pinned or is_conf or (now - updated) < HOT_SECONDS)
+        sum_info = summarize_concept(n.canonical_name, n.active_value or "", getattr(n, "summary", "") or "", n.category)
         out.append(
             Block(
                 node_id=n.node_id,
@@ -176,6 +181,7 @@ def build_blocks(
                 hot=hot,
                 value=n.active_value or "",
                 summary=getattr(n, "summary", "") or "",
+                summary_tokens=estimate_tokens(f"{sum_info['short_topic']} {sum_info['plain_english']}"),
             )
         )
     out.sort(key=lambda b: b.updated_at, reverse=True)
@@ -219,6 +225,7 @@ def build_wells(sessions: Iterable[Any]) -> List[Well]:
                 used=int(s.used_tokens),
                 max_tokens=int(s.max_context_tokens),
                 injected=list(meta.get("injected_concepts") or []),
+                fidelity=dict(meta.get("injected_fidelity") or {}),
             )
         )
     return wells
@@ -453,7 +460,8 @@ def render_wells(
                 bm = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
                 g.fill(wx + 1, yy, inner_w, 1, _st(hf, hb, meta=bm))
                 g.put(wx + 1, yy, GLYPH[b.kind], _st(hf, hb, True, bm))
-                g.put(wx + 3, yy, b.name[: inner_w - 3], _st(hf, hb, False, bm))
+                nm = ("≈ " + b.name) if wl.fidelity.get(b.name) == "summary" else b.name
+                g.put(wx + 3, yy, nm[: inner_w - 3], _st(hf, hb, False, bm))
             else:
                 g.fill(wx + 1, yy, inner_w, 1, _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         ctx_rows = rows_filled - n_inj
@@ -508,12 +516,14 @@ def render_wells(
     return g.to_text()
 
 
-def drop_preview(block: Block, well: Well) -> Tuple[str, bool]:
-    """Human readout of what a drop would do to the target window."""
-    after = (well.used + block.tokens) / well.max_tokens if well.max_tokens else 0.0
+def drop_preview(block: Block, well: Well, fidelity: str = "full") -> Tuple[str, bool]:
+    """Human readout of what a drop would do to the target window (`fidelity` = "full" | "summary")."""
+    summary = fidelity == "summary"
+    toks = (block.summary_tokens or block.tokens) if summary else block.tokens
+    after = (well.used + toks) / well.max_tokens if well.max_tokens else 0.0
     fits = after < COMPACT_AT
     line = (
-        f"{block.name} → [{well.key}] {well.agent_id}  ·  +{fmt_tokens(block.tokens)} tok  ·  "
+        f"{block.name} → [{well.key}] {well.agent_id}  ·  {'summary ' if summary else ''}+{fmt_tokens(toks)} tok  ·  "
         f"{well.pct * 100:.2f}% → {after * 100:.2f}%  ·  "
         + ("fits under 80%" if fits else "over the 80% compaction line")
     )
