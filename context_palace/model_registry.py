@@ -471,9 +471,31 @@ class ModelContextRegistry:
                     "USER_SETTINGS_CHANGE",
                 ):
                     harness_type = "antigravity"
+                elif obj.get("type") in ("session_meta", "turn_context") and isinstance(obj.get("payload"), dict):
+                    harness_type = "codex"
                 elif "sessionId" in obj or "cwd" in obj or obj.get("type") in ("user", "assistant"):
                     if harness_type == "custom":
                         harness_type = "claude_code"
+
+                # Capture session workspace / branch / external ID metadata when present
+                if isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                    session_meta["cwd"] = obj["cwd"].strip()
+                if isinstance(obj.get("gitBranch"), str) and obj["gitBranch"].strip():
+                    session_meta["git_branch"] = obj["gitBranch"].strip()
+                if isinstance(obj.get("slug"), str) and obj["slug"].strip():
+                    session_meta["slug"] = obj["slug"].strip()
+                if isinstance(obj.get("sessionId"), str) and obj["sessionId"].strip():
+                    session_meta["external_session_id"] = obj["sessionId"].strip()
+
+                payload = obj.get("payload")
+                if isinstance(payload, dict):
+                    if isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+                        session_meta["cwd"] = payload["cwd"].strip()
+                    if isinstance(payload.get("model"), str) and payload["model"].strip():
+                        detected_model = payload["model"].strip()
+                    git_info = payload.get("git")
+                    if isinstance(git_info, dict) and isinstance(git_info.get("branch"), str) and git_info["branch"].strip():
+                        session_meta["git_branch"] = git_info["branch"].strip()
 
                 # Direct model field extraction
                 for key in ("model", "model_id", "modelName", "selectedModel"):
@@ -500,10 +522,12 @@ class ModelContextRegistry:
 
                 # Antigravity USER_SETTINGS_CHANGE parsing: "Model Selection ... to Gemini 4 Argon (Medium)"
                 if obj.get("type") == "USER_SETTINGS_CHANGE" or "Model Selection" in str(obj.get("content", "")):
+                    from context_palace.window_identity import clean_model_selection_text
+
                     content_str = str(obj.get("content", ""))
-                    m = re.search(r"Model Selection.*?to\s+([^\n\r]+)", content_str, flags=re.IGNORECASE)
-                    if m:
-                        detected_model = m.group(1).strip()
+                    cleaned = clean_model_selection_text(content_str)
+                    if cleaned:
+                        detected_model = cleaned
 
                 # Optional explicit max_context_tokens in metadata
                 if isinstance(obj.get("max_context_tokens"), int):
@@ -561,7 +585,29 @@ class ModelContextRegistry:
         except Exception:
             pass
 
-        return AgentSession(
+        if "brain" in file_path.parts:
+            b_idx = file_path.parts.index("brain")
+            if b_idx + 1 < len(file_path.parts):
+                full_conv_id = file_path.parts[b_idx + 1]
+                session_meta.setdefault("conversation_id", full_conv_id)
+                try:
+                    from context_palace.window_identity import lookup_antigravity_summary
+
+                    ag_sum = lookup_antigravity_summary(full_conv_id)
+                    if ag_sum:
+                        for k in ("title", "workspace_uris", "agent_name", "parent_conversation_id"):
+                            if ag_sum.get(k):
+                                session_meta.setdefault(k, ag_sum[k])
+                        if ag_sum.get("parent_conversation_id") and ag_sum.get("agent_name"):
+                            session_meta.setdefault("window_kind", "worker")
+                            session_meta.setdefault(
+                                "parent_agent_id",
+                                f"agy-{str(ag_sum['parent_conversation_id'])[:8]}",
+                            )
+                except Exception:
+                    pass
+
+        sess = AgentSession(
             agent_id=agent_id,
             harness_type=harness_type,
             model_id=spec.model_id,
@@ -573,6 +619,13 @@ class ModelContextRegistry:
             updated_at=mtime,
             metadata=session_meta,
         )
+        try:
+            from context_palace.window_identity import enrich_session_metadata
+
+            enrich_session_metadata(sess)
+        except Exception:
+            pass
+        return sess
 
     @staticmethod
     def _derive_agent_id(file_path: Path, harness_type: str) -> str:
@@ -593,61 +646,12 @@ class ModelContextRegistry:
     @staticmethod
     def _detect_live_open_process_info() -> Dict[str, Any]:
         """
-        Inspect live OS processes (`ps`) and open file descriptors (`lsof -c agy`)
-        so closed terminal windows are immediately excluded from WINDOWS.
+        Inspect live OS agent processes (`agy`, `claude`, `codex`, `gemini`, `ollama`),
+        capturing host, TTY, terminal slot, PID, cwd, and per-PID conversation attribution.
         """
-        import subprocess
+        from context_palace.window_identity import inspect_live_processes
 
-        open_agy_conv_ids: set[str] = set()
-        agy_pids: List[str] = []
-        agy_tty_count = 0
-        claude_tty_count = 0
-        codex_tty_count = 0
-
-        try:
-            ps_out = subprocess.check_output(
-                ["ps", "-eo", "pid,tty,command"],
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-                text=True,
-            )
-            for ln in ps_out.splitlines():
-                parts = ln.strip().split(None, 2)
-                if len(parts) < 3:
-                    continue
-                pid, tty, cmd = parts
-                if tty == "??" or "grep" in cmd or "no-session-persistence" in cmd:
-                    continue
-                if re.search(r"(^|[ /])agy(\s|$)", cmd) and "remote-control serve" not in cmd:
-                    agy_tty_count += 1
-                    agy_pids.append(pid)
-                elif re.search(r"(^|[ /])claude(\s|$)", cmd):
-                    claude_tty_count += 1
-                elif re.search(r"(^|[ /])codex(\s|$)", cmd):
-                    codex_tty_count += 1
-        except Exception:
-            agy_tty_count = -1
-            claude_tty_count = -1
-
-        if agy_pids:
-            try:
-                lsof_out = subprocess.check_output(
-                    ["lsof", "-p", ",".join(agy_pids)],
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.5,
-                    text=True,
-                )
-                for m in re.finditer(r"/brain/([0-9a-fA-F\-]{8,36})(?:/|$)", lsof_out):
-                    open_agy_conv_ids.add(m.group(1))
-            except Exception:
-                pass
-
-        return {
-            "open_agy_conv_ids": open_agy_conv_ids,
-            "agy_tty_count": agy_tty_count,
-            "claude_tty_count": claude_tty_count,
-            "codex_tty_count": codex_tty_count,
-        }
+        return inspect_live_processes()
 
     def discover_local_agents(
         self,
@@ -656,150 +660,246 @@ class ModelContextRegistry:
         active_only: bool = True,
     ) -> List[AgentSession]:
         """
-        Scan local agent directories (e.g. ~/.gemini/antigravity-cli/brain and ~/.claude/projects)
-        for recent primary transcript files (excluding internal chunk files and headless subagents)
-        and return their live AgentSession states.
-        When `search_dirs is None` and `active_only=True`, filters strictly to currently open
-        terminal sessions so closed agent windows do not linger in the TUI.
+        Scan local agent directories (e.g. ~/.gemini/antigravity-cli/brain, ~/.claude/projects,
+        and ~/.codex/sessions) plus loaded Ollama models for active context windows and attach
+        machine, process, TTY, workspace, and title attribution to each session.
         """
+        from context_palace.window_identity import (
+            discover_ollama_ps_sessions,
+            enrich_session_metadata,
+            get_machine_identity,
+        )
+
         is_default_scan = search_dirs is None
         if search_dirs is None:
             default_dirs = [
                 os.path.expanduser("~/.gemini/antigravity-cli/brain"),
                 os.path.expanduser("~/.claude/projects"),
+                os.path.expanduser("~/.codex/sessions"),
             ]
             search_dirs = [d for d in default_dirs if os.path.isdir(d)]
 
-        live_info = (
+        live_info: Dict[str, Any] = (
             self._detect_live_open_process_info()
             if (is_default_scan and active_only)
             else {
+                "machine": get_machine_identity(),
+                "probe_ok": False,
                 "open_agy_conv_ids": set(),
                 "agy_tty_count": -1,
                 "claude_tty_count": -1,
                 "codex_tty_count": -1,
+                "agy_roots": {},
+                "agy_workers": {},
+                "claude_paths": {},
+                "codex_paths": {},
+                "ollama_pid": None,
             }
         )
-        open_agy_ids: set[str] = live_info["open_agy_conv_ids"]
-        agy_tty_count: int = live_info["agy_tty_count"]
-        claude_tty_count: int = live_info["claude_tty_count"]
+        machine = live_info.get("machine") or get_machine_identity()
+        probe_ok = bool(live_info.get("probe_ok"))
+        open_agy_ids: set[str] = set(live_info.get("open_agy_conv_ids") or ())
+        agy_roots: Dict[str, Dict[str, Any]] = dict(live_info.get("agy_roots") or {})
+        agy_workers: Dict[str, Dict[str, Any]] = dict(live_info.get("agy_workers") or {})
+        claude_paths: Dict[str, Dict[str, Any]] = dict(live_info.get("claude_paths") or {})
+        codex_paths: Dict[str, Dict[str, Any]] = dict(live_info.get("codex_paths") or {})
+        agy_tty_count = int(live_info.get("agy_tty_count", -1))
+        claude_tty_count = int(live_info.get("claude_tty_count", -1))
+        codex_tty_count = int(live_info.get("codex_tty_count", -1))
         now = time.time()
 
         candidates: List[Path] = []
+        seen_paths: set[str] = set()
+
+        def _add_cand(p: Path) -> None:
+            sp = str(p)
+            if sp not in seen_paths and p.exists():
+                seen_paths.add(sp)
+                candidates.append(p)
+
+        # Prioritize direct PID-bound files first so active terminal tabs never fall off due to mtime
+        if is_default_scan and active_only:
+            brain_root = Path(os.path.expanduser("~/.gemini/antigravity-cli/brain"))
+            for cid in list(agy_roots) + list(agy_workers):
+                tp = brain_root / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                if tp.exists():
+                    _add_cand(tp)
+            for cp in list(claude_paths) + list(codex_paths):
+                _add_cand(Path(cp))
+
         for d in search_dirs:
             root = Path(d).expanduser()
             if not root.exists():
                 continue
             if root.is_file():
-                candidates.append(root)
+                _add_cand(root)
                 continue
             for p in root.rglob("*.jsonl"):
-                # Skip internal chunk slices, observer daemons, and transcript_full duplicates
+                if str(p) in seen_paths:
+                    continue
                 if (
                     "chunks" in p.parts
                     or "subagents" in p.parts
-                    or any("observer-sessions" in part for part in p.parts)
+                    or any("observer-sessions" in part or "--claude-plans" in part for part in p.parts)
                     or p.name == "transcript_full.jsonl"
                 ):
                     continue
-                # For Antigravity brain directories, only inspect primary transcript.jsonl files
                 if "brain" in p.parts:
                     if p.name != "transcript.jsonl":
                         continue
+                    idx = p.parts.index("brain")
+                    conv_dir = p.parts[idx + 1] if idx + 1 < len(p.parts) else ""
                     if is_default_scan and active_only:
-                        idx = p.parts.index("brain")
-                        conv_dir = p.parts[idx + 1] if idx + 1 < len(p.parts) else ""
                         if agy_tty_count == 0:
                             continue
-                        if open_agy_ids and conv_dir not in open_agy_ids:
+                        if probe_ok and open_agy_ids and conv_dir not in open_agy_ids:
                             continue
                         if not open_agy_ids and (now - p.stat().st_mtime) > 1800:
                             continue
-                    try:
-                        txt = p.read_text(encoding="utf-8", errors="ignore")
-                        if '"USER_INPUT"' not in txt:
+                    if conv_dir not in agy_workers and active_only:
+                        try:
+                            txt = p.read_text(encoding="utf-8", errors="ignore")
+                            if '"USER_INPUT"' not in txt:
+                                continue
+                        except OSError:
                             continue
-                    except OSError:
-                        continue
                 elif is_default_scan and active_only and ".claude" in str(p):
-                    if claude_tty_count == 0:
+                    if claude_tty_count == 0 or claude_paths:
                         continue
                     try:
                         if (now - p.stat().st_mtime) > 7200:
                             continue
                     except OSError:
                         continue
-                candidates.append(p)
+                elif is_default_scan and active_only and ".codex" in str(p):
+                    if codex_tty_count == 0 or codex_paths:
+                        continue
+                    try:
+                        if (now - p.stat().st_mtime) > 7200:
+                            continue
+                    except OSError:
+                        continue
+                _add_cand(p)
 
-        # Sort by modification time descending
         candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
 
-        sessions: List[AgentSession] = []
-        seen_ids = set()
+        root_sessions: List[AgentSession] = []
+        worker_sessions: List[AgentSession] = []
+        seen_ids: set[str] = set()
         claude_added = 0
         agy_added = 0
+
         for cand in candidates:
-            if len(sessions) >= limit:
-                break
             try:
                 sess = self.detect_agent_session_from_file(str(cand))
                 if sess.agent_id in seen_ids:
                     continue
+
+                proc_extra: Optional[Dict[str, Any]] = None
+                if "brain" in cand.parts:
+                    b_idx = cand.parts.index("brain")
+                    conv_id = cand.parts[b_idx + 1] if b_idx + 1 < len(cand.parts) else ""
+                    proc_extra = agy_roots.get(conv_id) or agy_workers.get(conv_id)
+                elif str(cand) in claude_paths:
+                    proc_extra = claude_paths[str(cand)]
+                elif str(cand) in codex_paths:
+                    proc_extra = codex_paths[str(cand)]
+
                 if is_default_scan and active_only:
-                    if sess.harness_type == "claude_code" and claude_tty_count > 0 and claude_added >= claude_tty_count:
+                    if sess.harness_type == "claude_code" and not claude_paths and claude_tty_count > 0 and claude_added >= claude_tty_count:
                         continue
-                    if sess.harness_type == "antigravity" and agy_tty_count > 0 and not open_agy_ids and agy_added >= agy_tty_count:
+                    if sess.harness_type == "antigravity" and not open_agy_ids and agy_tty_count > 0 and agy_added >= agy_tty_count:
                         continue
+
+                if proc_extra or is_default_scan:
+                    enrich_session_metadata(sess, extra=proc_extra, machine=machine)
+
                 seen_ids.add(sess.agent_id)
                 if sess.harness_type == "claude_code":
                     claude_added += 1
                 elif sess.harness_type == "antigravity":
                     agy_added += 1
-                sessions.append(sess)
+
+                is_worker = sess.metadata.get("window_kind") == "worker"
+                if is_worker:
+                    worker_sessions.append(sess)
+                else:
+                    root_sessions.append(sess)
             except Exception:
                 continue
 
-        return sessions
+        extra_models: List[AgentSession] = []
+        if is_default_scan and active_only:
+            for ms in discover_ollama_ps_sessions(self, machine=machine, ollama_pid=live_info.get("ollama_pid")):
+                if ms.agent_id not in seen_ids:
+                    seen_ids.add(ms.agent_id)
+                    extra_models.append(ms)
+
+        combined = root_sessions + extra_models + worker_sessions
+        return combined[:limit]
 
 
-def sync_live_agent_sessions(lake: Any, registry: Optional[ModelContextRegistry] = None) -> List[AgentSession]:
+def sync_live_agent_sessions(
+    lake: Any,
+    registry: Optional[ModelContextRegistry] = None,
+    limit: int = 24,
+) -> List[AgentSession]:
     """
     Reconcile `lake.list_agent_sessions()` with actually open local agent processes.
     - Only runs auto-pruning on the user's real local Context Lake (`~/.context_palace/context_lake.db`)
-      or when existing sessions point to `~/.gemini/` or `~/.claude/` transcripts.
-    - Closed sessions are deleted from `agent_sessions` immediately so reopening or refreshing
+      or when existing sessions point to local `~/.gemini/`, `~/.claude/`, or `~/.codex/` transcripts.
+    - Never prunes sessions explicitly belonging to another host machine (`metadata['host']`).
+    - Closed local sessions are deleted from `agent_sessions` immediately so refreshing
       the TUI never shows stale closed windows.
     - Preserves `metadata['injected_concepts']` on open sessions for Drag & Drop Context Windows.
     """
+    from context_palace.window_identity import enrich_session_metadata, get_machine_identity, is_remote_session
+
     reg = registry if isinstance(registry, ModelContextRegistry) else ModelContextRegistry()
     existing: List[AgentSession] = (
         list(lake.list_agent_sessions()) if hasattr(lake, "list_agent_sessions") else []
     )
     db_path_str = str(getattr(lake, "db_path", "") or "")
     default_db_str = os.path.expanduser("~/.context_palace/context_lake.db")
-    is_live_user_db = os.path.abspath(os.path.expanduser(db_path_str)) == os.path.abspath(default_db_str) if db_path_str and db_path_str != ":memory:" else False
+    is_live_user_db = (
+        os.path.abspath(os.path.expanduser(db_path_str)) == os.path.abspath(default_db_str)
+        if db_path_str and db_path_str != ":memory:"
+        else False
+    )
+
+    local_host = get_machine_identity()["host"]
+
+    def _is_closed_local_transcript(sess: AgentSession) -> bool:
+        if is_remote_session(sess, local_host=local_host):
+            return False
+        tp = str(sess.transcript_path or "")
+        return (
+            ".gemini/antigravity-cli/brain" in tp
+            or ".claude/projects" in tp
+            or ".codex/sessions" in tp
+            or (bool(tp) and not os.path.exists(tp))
+        )
 
     has_real_transcript_sessions = any(
-        s.transcript_path
-        and (".gemini/antigravity-cli/brain" in str(s.transcript_path) or ".claude/projects" in str(s.transcript_path))
+        not is_remote_session(s, local_host=local_host)
+        and s.transcript_path
+        and (
+            ".gemini/antigravity-cli/brain" in str(s.transcript_path)
+            or ".claude/projects" in str(s.transcript_path)
+            or ".codex/sessions" in str(s.transcript_path)
+        )
         for s in existing
     )
     if not is_live_user_db and not has_real_transcript_sessions:
         return existing
 
-    live_sessions = reg.discover_local_agents(search_dirs=None, limit=10, active_only=True)
+    live_sessions = reg.discover_local_agents(search_dirs=None, limit=limit, active_only=True)
     live_by_id = {s.agent_id: s for s in live_sessions}
     existing_by_id = {s.agent_id: s for s in existing}
 
-    # Prune closed transcript sessions from the database
+    # Prune closed local transcript sessions from the database while preserving remote peer sessions
     for old_s in existing:
-        tp = str(old_s.transcript_path or "")
-        is_local_transcript = (
-            ".gemini/antigravity-cli/brain" in tp
-            or ".claude/projects" in tp
-            or (tp and not os.path.exists(tp))
-        )
-        if is_local_transcript and old_s.agent_id not in live_by_id:
+        if old_s.agent_id not in live_by_id and _is_closed_local_transcript(old_s):
             if hasattr(lake, "delete_agent_session"):
                 lake.delete_agent_session(old_s.agent_id)
 
@@ -812,19 +912,14 @@ def sync_live_agent_sessions(lake: Any, registry: Optional[ModelContextRegistry]
             for key in ("injected_concepts", "injected_fidelity", "injection_auto_pinned", "compaction_undo"):
                 if prev.metadata.get(key):
                     s.metadata[key] = prev.metadata[key]
+        enrich_session_metadata(s)
         if hasattr(lake, "upsert_agent_session"):
             lake.upsert_agent_session(s)
         result.append(s)
 
-    # Keep any manually created custom sessions that don't come from closed local transcripts
+    # Keep custom and remote-machine sessions that aren't local closed transcripts
     for old_s in existing:
-        tp = str(old_s.transcript_path or "")
-        is_local_transcript = (
-            ".gemini/antigravity-cli/brain" in tp
-            or ".claude/projects" in tp
-            or (tp and not os.path.exists(tp))
-        )
-        if not is_local_transcript and old_s.agent_id not in live_by_id:
+        if old_s.agent_id not in live_by_id and not _is_closed_local_transcript(old_s):
             result.append(old_s)
 
     return result
@@ -832,3 +927,40 @@ def sync_live_agent_sessions(lake: Any, registry: Optional[ModelContextRegistry]
 
 def raw_lower_or_norm(raw_model_id: str, norm_id: str) -> str:
     return (raw_model_id or norm_id).strip().lower()
+
+
+for _extra_spec in (
+    ModelWindowSpec(
+        model_id="gemini-4-hydrogen",
+        canonical_name="Gemini 4 Hydrogen",
+        provider="google",
+        max_context_tokens=1_000_000,
+        max_output_tokens=65_536,
+        source="builtin_catalog",
+    ),
+    ModelWindowSpec(
+        model_id="claude-sonnet-4-6",
+        canonical_name="Claude Sonnet 4.6",
+        provider="anthropic",
+        max_context_tokens=200_000,
+        max_output_tokens=64_000,
+        source="builtin_catalog",
+    ),
+    ModelWindowSpec(
+        model_id="claude-opus-4-6",
+        canonical_name="Claude Opus 4.6",
+        provider="anthropic",
+        max_context_tokens=200_000,
+        max_output_tokens=64_000,
+        source="builtin_catalog",
+    ),
+    ModelWindowSpec(
+        model_id="gpt-5-codex",
+        canonical_name="GPT-5 Codex",
+        provider="openai",
+        max_context_tokens=256_000,
+        max_output_tokens=32_768,
+        source="builtin_catalog",
+    ),
+):
+    BUILTIN_MODEL_SPECS.setdefault(_extra_spec.model_id, _extra_spec)

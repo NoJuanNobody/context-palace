@@ -448,12 +448,28 @@ def build_windows_pane(data: DashboardData) -> Group:
             "0",
             Text("IDLE", style=th.s_45),
         )
+    from context_palace.window_identity import describe_window
+
     for sess in data.sessions:
         aid = sess.agent_id
+        desc = describe_window(sess)
         topic_3_5w, _ = get_session_topic_summary(sess)
         name_base = th.s_strong if aid == data.selected_agent_id else th.s_ink
-        agent_line = Text(aid, style=_click(name_base, "manage_agent", aid))
-        topic_line = Text(f"↳ {topic_3_5w}", style=_click(th.s_60, "manage_agent", aid))
+        agent_line = Text()
+        if desc["has_identity"]:
+            agent_line.append(desc["name"], style=_click(name_base, "manage_agent", aid))
+            if desc["short_id"] and desc["short_id"] not in desc["name"]:
+                agent_line.append(f" [{desc['short_id']}]", style=_click(th.s_45, "manage_agent", aid))
+        else:
+            agent_line.append(aid, style=_click(name_base, "manage_agent", aid))
+        if desc["has_identity"] and desc["compact_location"]:
+            cwd_part = f" · {desc['cwd_short']}" if (desc["cwd_short"] and desc["cwd_short"] != "~" and desc["cwd_short"] not in desc["name"]) else ""
+            topic_line = Text(
+                f"@{desc['compact_location']}{cwd_part} · {topic_3_5w}",
+                style=_click(th.s_60, "manage_agent", aid),
+            )
+        else:
+            topic_line = Text(f"↳ {topic_3_5w}", style=_click(th.s_60, "manage_agent", aid))
         dnd_line = Text()
         dnd_line.append("[⬇ Drop]", style=_click(th.s_strong, "drop_on_window", aid))
         dnd_line.append(" ", style=th.s_45)
@@ -467,10 +483,22 @@ def build_windows_pane(data: DashboardData) -> Group:
         used = Text(f"{sess.used_tokens:,} / {sess.max_context_tokens:,}", style=_click(th.s_ink, "manage_agent", aid))
         bar = usage_bar(sess.used_tokens, sess.max_context_tokens, theme=th)
         bar.append(f"  {sess.utilization_pct:.2f}%", style=_click(th.s_ink, "manage_agent", aid))
+        slot_bits = [x for x in (desc["term_slot"] or desc["term_app"],) if x]
+        slot_str = slot_bits[0] if slot_bits else ""
+        if desc["pid"]:
+            slot_str = f"{slot_str} · {desc['pid']}" if slot_str else f"pid {desc['pid']}"
+        harness_cell: Any = (
+            Group(
+                Text(str(sess.harness_type), style=_click(th.s_60, "manage_agent", aid)),
+                Text(slot_str, style=_click(th.s_45, "manage_agent", aid)),
+            )
+            if slot_str
+            else Text(str(sess.harness_type), style=_click(th.s_60, "manage_agent", aid))
+        )
         table.add_row(
             agent_cell,
-            Text(str(sess.harness_type), style=_click(th.s_60, "manage_agent", aid)),
-            Text(str(sess.model_id), style=_click(th.s_60, "manage_agent", aid)),
+            harness_cell,
+            Text(desc["model_label"], style=_click(th.s_60, "manage_agent", aid)),
             Group(used, bar),
             Text(f"{sess.remaining_headroom:,}", style=_click(th.s_ink, "manage_agent", aid)),
             Text(f"{sess.adaptive_capsule_budget():,}", style=_click(th.s_ink, "manage_agent", aid)),
@@ -982,15 +1010,18 @@ def build_audit_pane(data: DashboardData, max_events: int = 3, max_chat_turns: i
             )
             lines.append(row_t)
     elif data.sessions:
+        from context_palace.window_identity import describe_window
+
         for sess in data.sessions[:3]:
             s_topic, s_prev = get_session_topic_summary(sess)
+            desc = describe_window(sess)
             row_t = Text("  • ")
             row_t.append(
                 f"{s_topic}",
                 style=_click(th.s_strong, "manage_agent", sess.agent_id),
             )
             row_t.append(
-                f" ({sess.agent_id}) — {_clip(s_prev or sess.model_id, 52)}",
+                f" ({desc['display_label']}) — {_clip(s_prev or desc['model_label'], 52)}",
                 style=_click(th.s_60, "manage_agent", sess.agent_id),
             )
             lines.append(row_t)

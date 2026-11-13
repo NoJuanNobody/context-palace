@@ -192,6 +192,10 @@ class ContextPalaceMCPServer:
                             "type": ["string", "null"],
                             "description": "Optional agent ID to filter status for a single connected session.",
                         },
+                        "host": {
+                            "type": ["string", "null"],
+                            "description": "Optional machine/host name filter (e.g. MBP, mac-studio).",
+                        },
                     },
                 },
             },
@@ -560,19 +564,46 @@ class ContextPalaceMCPServer:
             }
 
         if name == "context_window_status":
+            from context_palace.window_identity import describe_window
+
             agent_id = args.get("agent_id")
+            host_filter = str(args.get("host") or "").strip().lower()
             sessions = self._list_all_sessions(agent_id=str(agent_id) if agent_id else None)
             session_dicts = []
             compaction_alerts = []
             for s in sessions:
+                desc = describe_window(s)
+                if host_filter:
+                    hay = f"{desc['host']} {desc['host_short']} {desc['compact_location']}".lower()
+                    if host_filter not in hay:
+                        continue
                 d = s.to_dict()
                 d["adaptive_capsule_budget"] = s.adaptive_capsule_budget()
+                d["window"] = desc
+                d["display_label"] = desc["display_label"]
+                d["host"] = desc["host"]
+                d["host_short"] = desc["host_short"]
+                d["pid"] = desc["pid"]
+                d["tty"] = desc["tty"]
+                d["term_app"] = desc["term_app"]
+                d["term_slot"] = desc["term_slot"]
+                d["cwd"] = desc["cwd"]
+                d["project"] = desc["project"]
+                d["title"] = desc["title"]
+                d["window_kind"] = desc["window_kind"]
+                d["agent_name"] = desc["agent_name"]
+                d["parent_agent_id"] = desc["parent_agent_id"]
+                d["model_label"] = desc["model_label"]
                 session_dicts.append(d)
                 if s.needs_compaction:
                     compaction_alerts.append(
                         {
                             "agent_id": s.agent_id,
+                            "display_label": desc["display_label"],
+                            "host": desc["host"],
+                            "tty": desc["tty"],
                             "model_id": s.model_id,
+                            "model_label": desc["model_label"],
                             "utilization_pct": s.utilization_pct,
                             "remaining_headroom": s.remaining_headroom,
                             "recommended_capsule_budget": s.adaptive_capsule_budget(),

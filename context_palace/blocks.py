@@ -142,6 +142,9 @@ class Well:
     max_tokens: int
     injected: List[str] = field(default_factory=list)
     fidelity: Dict[str, str] = field(default_factory=dict)   # canonical name -> "summary" (absent = full)
+    label: str = ""
+    location: str = ""
+    model_label: str = ""
 
     @property
     def pct(self) -> float:
@@ -216,10 +219,13 @@ def layout_wall(blocks: Sequence[Block], width: int) -> List[List[Placed]]:
 
 def build_wells(sessions: Iterable[Any]) -> List[Well]:
     """Live agent windows → wells, keyed 1..9 in a stable order (highest utilisation first)."""
+    from context_palace.window_identity import describe_window
+
     ss = sorted(sessions, key=lambda s: (-(s.used_tokens / s.max_context_tokens if s.max_context_tokens else 0), s.agent_id))
     wells: List[Well] = []
     for i, s in enumerate(ss[:9], start=1):
         meta = s.metadata if isinstance(getattr(s, "metadata", None), dict) else {}
+        desc = describe_window(s)
         wells.append(
             Well(
                 key=str(i),
@@ -229,6 +235,9 @@ def build_wells(sessions: Iterable[Any]) -> List[Well]:
                 max_tokens=int(s.max_context_tokens),
                 injected=list(meta.get("injected_concepts") or []),
                 fidelity=dict(meta.get("injected_fidelity") or {}),
+                label=desc["name"],
+                location=desc["compact_location"],
+                model_label=desc["model_label"],
             )
         )
     return wells
@@ -405,6 +414,25 @@ def render_lake(
     return g.to_text()
 
 
+def _well_subtitle(wl: Well, max_len: int) -> str:
+    """Format a compact well subtitle (`@host:tty · Model` or `Model`) within `max_len` chars."""
+    mdl = wl.model_label or wl.model_id
+    loc = wl.location
+    if not loc:
+        return mdl[:max_len]
+    full = f"{loc} · {mdl}"
+    if len(full) <= max_len:
+        return full
+    # Compress `owner-MBP:ttys000` -> `MBP:ttys000` in tight well columns so the model stays visible
+    if ":" in loc:
+        host_p, tty_p = loc.split(":", 1)
+        brief_host = host_p.rsplit("-", 1)[-1] if "-" in host_p else host_p
+        compact = f"{brief_host}:{tty_p} · {mdl}"
+        if len(compact) <= max_len or len(brief_host) + len(tty_p) + 4 < max_len:
+            return compact[:max_len]
+    return full[:max_len]
+
+
 def render_wells(
     wells: Sequence[Well],
     blocks_by_name: Dict[str, Block],
@@ -447,8 +475,8 @@ def render_wells(
         meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
         key_st = _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta)
         g.put(wx, 0, f"[{wl.key}]", key_st)
-        g.put(wx + 4, 0, wl.agent_id[: ww - 6], _st(ink, bg, True, meta))
-        g.put(wx, 1, wl.model_id[: ww - 2], _st(ink45, bg, meta=meta))
+        g.put(wx + 4, 0, (wl.label or wl.agent_id)[: ww - 6], _st(ink, bg, True, meta))
+        g.put(wx, 1, _well_subtitle(wl, max(4, ww - 2)), _st(ink45, bg, meta=meta))
         col = ink if is_t else (warn if wl.hot else ink45)
         top_y, inner_w, inner_h = 3, ww - 3, well_h - 2
         h_line, v_line = ("═", "║") if is_t else ("━", "┃") if wl.hot else ("─", "│")
@@ -524,13 +552,15 @@ def render_wells(
             meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
             is_t = target_key == wl.key
             g.put(0, yy, f"[{wl.key}]", _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta))
+            wname = wl.label or wl.agent_id
+            wsub = _well_subtitle(wl, 16)
             if wide:
-                g.put(4, yy, f"{wl.agent_id[:20]:<21}{wl.model_id[:16]:<17}", _st(ink, bg, meta=meta))
+                g.put(4, yy, f"{wname[:20]:<21}{wsub[:16]:<17}", _st(ink, bg, meta=meta))
                 bar_x, bar_w = 42, max(4, min(18, width - 61))
             else:  # no model column: name + bar + pct, all inside `width`
                 bar_w = 6
                 name_w = max(4, width - 4 - 1 - bar_w - 1 - 4)
-                g.put(4, yy, wl.agent_id[:name_w], _st(ink, bg, meta=meta))
+                g.put(4, yy, wname[:name_w], _st(ink, bg, meta=meta))
                 bar_x = 4 + name_w + 1
             filled = round(bar_w * min(1.0, wl.pct))
             g.put(bar_x, yy, "━" * filled, _st(warn if wl.hot else ink, bg, meta=meta))
@@ -549,8 +579,11 @@ def drop_preview(block: Block, well: Well, fidelity: str = "full") -> Tuple[str,
     toks = (block.summary_tokens or block.tokens) if summary else block.tokens
     after = (well.used + toks) / well.max_tokens if well.max_tokens else 0.0
     fits = after < COMPACT_AT
+    who = well.label or well.agent_id
+    if well.location:
+        who = f"{who} @{well.location}"
     line = (
-        f"{block.name} → [{well.key}] {well.agent_id}  ·  {'summary ' if summary else ''}+{fmt_tokens(toks)} tok  ·  "
+        f"{block.name} → [{well.key}] {who}  ·  {'summary ' if summary else ''}+{fmt_tokens(toks)} tok  ·  "
         f"{well.pct * 100:.2f}% → {after * 100:.2f}%  ·  "
         + ("fits under 80%" if fits else "over the 80% compaction line")
     )

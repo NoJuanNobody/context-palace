@@ -243,8 +243,12 @@ def _fallback_render_list_all_report(inventory: Dict[str, Any], fmt: str = "rich
 
     lines.extend(["", "--- [Table 3: Agent Sessions] ---"])
     for s in inventory.get("agent_sessions", []):
+        meta = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+        loc = ":".join(x for x in (meta.get("host_short") or meta.get("host"), meta.get("tty")) if x)
+        title = meta.get("title") or meta.get("project") or ""
+        badge = f" [{title} @{loc}]" if (title and loc) else (f" [@{loc}]" if loc else (f" [{title}]" if title else ""))
         lines.append(
-            f"• {s.get('agent_id')} ({s.get('harness_type')} / {s.get('model_id')}): "
+            f"• {s.get('agent_id')}{badge} ({s.get('harness_type')} / {meta.get('model_label') or s.get('model_id')}): "
             f"{s.get('used_tokens', 0):,} / {s.get('max_context_tokens', 0):,} tokens"
         )
     if not inventory.get("agent_sessions"):
@@ -1227,6 +1231,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sec_exec.add_argument("--json", action="store_true", help="Emit JSON result")
     p_sec_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
+    # 13. windows (live machine/TTY/process/project window identification)
+    p_windows = subparsers.add_parser(
+        "windows",
+        aliases=["win"],
+        help="Identify all live agent context windows across machines, TTYs, terminal tabs, and projects",
+    )
+    p_windows.add_argument("--host", default="", help="Filter windows by machine hostname/alias (e.g. MBP, Studio)")
+    p_windows.add_argument("--limit", type=int, default=24, help="Maximum local windows to discover")
+    p_windows.add_argument("--no-sync", action="store_true", help="Inspect persisted lake sessions without local OS probing")
+    p_windows.add_argument("--json", action="store_true", help="Output structured JSON")
+
     return parser
 
 
@@ -1874,6 +1889,67 @@ def main(argv: Optional[List[str]] = None) -> int:
             return int(res["returncode"])
 
         parser.parse_args(["secret", "--help"])
+        return 0
+
+    if sub in ("windows", "win"):
+        from context_palace.model_registry import sync_live_agent_sessions
+        from context_palace.window_identity import describe_window, get_machine_identity
+
+        mach = get_machine_identity()
+        limit_val = int(getattr(args, "limit", 24) or 24)
+        if getattr(args, "no_sync", False):
+            sessions = list(lake.list_agent_sessions()) if hasattr(lake, "list_agent_sessions") else []
+        else:
+            sessions = sync_live_agent_sessions(lake, registry, limit=limit_val)
+            if not sessions:
+                sessions = registry.discover_local_agents(limit=limit_val)
+
+        host_q = str(getattr(args, "host", "") or "").strip().lower()
+        rows: List[Dict[str, Any]] = []
+        for s in sessions:
+            desc = describe_window(s)
+            if host_q:
+                hay = f"{desc['host']} {desc['host_short']} {desc['compact_location']}".lower()
+                if host_q not in hay:
+                    continue
+            d = s.to_dict() if hasattr(s, "to_dict") else dict(s)
+            d["window"] = desc
+            rows.append(d)
+
+        machines = sorted({r["window"]["host"] or mach["host"] for r in rows}) or [mach["host"]]
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "local_machine": mach,
+                        "machines": machines,
+                        "window_count": len(rows),
+                        "windows": rows,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if not rows:
+            print(f"No live agent context windows found on {mach['host']}.")
+            return 0
+
+        print(f"Live Context Windows ({len(rows)} across {len(machines)} machine(s): {', '.join(machines)})")
+        print("-" * 132)
+        print(f"{'WINDOW':<28} {'MACHINE · TTY · SLOT · PID':<52} {'HARNESS':<11} {'MODEL':<18} {'USED / MAX':<17} {'ID'}")
+        print("-" * 132)
+        for r in rows:
+            w = r["window"]
+            name = (w["name"] or w["agent_id"])[:27]
+            loc = (w["full_location"] or w["compact_location"] or w["host"] or "-")[:51]
+            har = str(r.get("harness_type", "-"))[:11]
+            mdl = str(w["model_label"] or r.get("model_id", "-"))[:18]
+            usage = f"{r.get('used_tokens', 0):,}/{r.get('max_context_tokens', 0):,}"
+            if w["cwd_short"] and w["cwd_short"] not in ("~", w["name"]):
+                name = f"{name[:18]} ({w['cwd_short'][:7]})" if len(name) > 18 else name
+            print(f"{name:<28} {loc:<48} {har:<11} {mdl:<18} {usage:<17} {r.get('agent_id', '')}")
         return 0
 
     return 0

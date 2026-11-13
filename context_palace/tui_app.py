@@ -649,6 +649,19 @@ class AgentCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
                         (f"{len(owned)} active concept node(s) in the lake", th.s_60),
                     ),
                 ]
+                from context_palace.window_identity import describe_window
+
+                desc = describe_window(self.sess)
+                if desc["has_identity"]:
+                    loc_detail = desc["full_location"] or desc["host"] or "-"
+                    ws_detail = desc["cwd_short"] or desc["project"] or "-"
+                    sess_lines.insert(
+                        0,
+                        Text.assemble(
+                            ("• Machine / Process:   ", th.s_strong),
+                            (f"{desc['display_label']}  ({loc_detail} · cwd {ws_detail})", th.s_60),
+                        ),
+                    )
                 yield Static(
                     Panel(
                         Group(*sess_lines),
@@ -1303,15 +1316,23 @@ class DragDropStudioScreen(ModalScreen[None]):
                 )
             )
         node_by_cname = {n.canonical_name: n for n in nodes}
+        from context_palace.window_identity import describe_window
+
         for s in sessions:
             aid = s.agent_id
+            desc = describe_window(s)
             topic_3_5w, latest_detail = get_session_topic_summary(s)
             meta = s.metadata if isinstance(getattr(s, "metadata", None), dict) else {}
             injected = list(meta.get("injected_concepts") or [])
 
             w1 = Text()
-            w1.append(f"● OPEN WINDOW: {aid}  ", style=th.s_strong)
-            w1.append(f"({s.harness_type} · {s.model_id} · {s.used_tokens:,}/{s.max_context_tokens:,} tok · {s.utilization_pct:.1f}%)", style=th.s_60)
+            w1.append(f"● OPEN WINDOW: {desc['display_label']}  ", style=th.s_strong)
+            loc_str = f" · {desc['full_location']}" if desc["full_location"] else ""
+            cwd_str = f" · {desc['cwd_short']}" if (desc["cwd_short"] and desc["cwd_short"] != "~") else ""
+            w1.append(
+                f"({s.harness_type} · {desc['model_label']}{loc_str}{cwd_str} · {s.used_tokens:,}/{s.max_context_tokens:,} tok · {s.utilization_pct:.1f}%)",
+                style=th.s_60,
+            )
 
             w2 = Text.assemble(
                 ("  Window Topic Summary (3-5w): ", th.s_60),
@@ -1761,7 +1782,11 @@ class BlocksScreen(Screen[None]):
             left.append("   ")
             left.append(" GRAB ", style=Style(color=th.bg, bgcolor=hb, bold=True))
             left.append(f" {self.grabbed.name} → ", style=th.s_strong)
-            left.append(f"[{wl.key}] {wl.agent_id}" if wl else "(no window)", style=th.s_strong)
+            if wl:
+                wlbl = f"[{wl.key}] {wl.label or wl.agent_id}" + (f" @{wl.location}" if wl.location else "")
+                left.append(wlbl, style=th.s_strong)
+            else:
+                left.append("(no window)", style=th.s_strong)
         tabs = Text()
         tabs.append(" Palace ", style=_modal_click(th.s_45, "close"))
         tabs.append("  ")
