@@ -1041,6 +1041,13 @@ class MemoryPalaceTUI:
                     injected.remove(node.canonical_name)
                 injected.insert(0, node.canonical_name)
                 sess.metadata["injected_concepts"] = injected
+                if not node.pinned:
+                    # The "p" call below pins the concept lake-wide as a side effect of injecting; remember
+                    # that, so compact_window can tell injection-pins from pins the user chose.
+                    auto = list(sess.metadata.get("injection_auto_pinned") or [])
+                    if node.canonical_name not in auto:
+                        auto.append(node.canonical_name)
+                    sess.metadata["injection_auto_pinned"] = auto
                 self.lake.upsert_agent_session(sess)
                 c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
                 short_topic = c_info["short_topic"]
@@ -1150,6 +1157,126 @@ class MemoryPalaceTUI:
                     "action": "dnd_remove_from_window",
                     "node": node_ref,
                     "agent_id": agent_id,
+                }
+
+            if op in ("compact_window", "undo_compaction"):
+                # NOTE: this compacts the window's injected *context capsule* (blocks we pushed into it).
+                # It does NOT touch the agent's live transcript; AgentSession.used_tokens is unchanged.
+                import time as _time
+                from context_palace.blocks import estimate_tokens
+
+                agent_id = str(payload.get("agent_id") or self.selected_agent_id or "").strip()
+                sess = self.lake.get_agent_session(agent_id) if agent_id and hasattr(self.lake, "get_agent_session") else None
+                if sess is None:
+                    raise KeyError(f"Agent window {agent_id!r} not found.")
+                if not isinstance(sess.metadata, dict):
+                    sess.metadata = {}
+
+                def _set_tokens(names: List[str]) -> int:
+                    total = 0
+                    for nm in names:
+                        nd = self.lake.get_concept(nm)
+                        if nd is not None:
+                            total += estimate_tokens(
+                                " ".join(x for x in (nd.canonical_name, nd.active_value, getattr(nd, "summary", "")) if x)
+                            )
+                    return total
+
+                if op == "undo_compaction":
+                    undo = sess.metadata.get("compaction_undo")
+                    if not isinstance(undo, dict):
+                        raise ValueError(f"Nothing to undo for window {agent_id!r}.")
+                    tokens_before = _set_tokens(list(sess.metadata.get("injected_concepts") or []))
+                    sess.metadata["injected_concepts"] = list(undo.get("previous_injected") or [])
+                    sess.metadata.pop("compaction_undo", None)
+                    self.lake.upsert_agent_session(sess)
+                    self.lake.delete_concept(str(undo.get("capsule") or ""))  # soft delete (tombstone)
+                    tokens_after = _set_tokens(sess.metadata["injected_concepts"])
+                    self.status_message = f"Undid compaction in Window '{agent_id}' (capsule '{undo.get('capsule')}' tombstoned)"
+                    return {
+                        "status": "ok",
+                        "action": "dnd_undo_compaction",
+                        "agent_id": agent_id,
+                        "capsule": undo.get("capsule"),
+                        "injected_concepts": sess.metadata["injected_concepts"],
+                        "tokens_before": tokens_before,
+                        "tokens_after": tokens_after,
+                    }
+
+                injected = list(sess.metadata.get("injected_concepts") or [])
+                auto_pinned = set(sess.metadata.get("injection_auto_pinned") or [])  # pinned only by injecting
+                pinned_names: List[str] = []
+                fuse_nodes: List[Any] = []
+                for nm in injected:
+                    nd = self.lake.get_concept(nm)
+                    if nd is None:
+                        continue
+                    if nd.pinned and nd.canonical_name not in auto_pinned:
+                        pinned_names.append(nd.canonical_name)
+                    else:
+                        fuse_nodes.append(nd)
+                if len(fuse_nodes) < 2:
+                    raise ValueError(
+                        f"Window {agent_id!r} needs at least 2 non-pinned injected blocks to compact "
+                        f"(has {len(fuse_nodes)})."
+                    )
+                tokens_before = _set_tokens(injected)
+                parts = []
+                for nd in fuse_nodes:
+                    info = summarize_concept(nd.canonical_name, nd.active_value, nd.summary, nd.category)
+                    parts.append(f"{nd.canonical_name}: {info['short_topic']}")
+                value = f"Compacted context capsule ({len(fuse_nodes)} blocks): " + "; ".join(parts)
+                stamp = _time.strftime("%Y%m%d_%H%M%S")
+                cname = f"capsule_{re.sub(r'[^A-Za-z0-9]+', '_', agent_id).strip('_')}_{stamp}"
+                capsule = self.lake.create_concept(
+                    canonical_name=cname,
+                    category="architecture",
+                    value=value,
+                    summary=f"[{agent_id}] fused {len(fuse_nodes)} injected blocks",
+                    confidence=0.9,
+                    pinned=False,
+                    source_agent_id=agent_id,
+                    provenance_type="user_explicit",
+                )
+                new_injected = [*pinned_names, capsule.canonical_name]
+                sess.metadata["compaction_undo"] = {
+                    "previous_injected": injected,
+                    "capsule": capsule.canonical_name,
+                    "fused": [n.canonical_name for n in fuse_nodes],
+                    "at": _time.time(),
+                }
+                sess.metadata["injected_concepts"] = new_injected
+                # the sidecar refresh below pins the capsule like any injection; mark it so it can be re-fused
+                sess.metadata["injection_auto_pinned"] = [*auto_pinned, capsule.canonical_name]
+                self.lake.upsert_agent_session(sess)
+                tokens_after = _set_tokens(new_injected)
+                try:
+                    self.execute_key_action(
+                        "p",
+                        {
+                            "node_id_or_name": capsule.canonical_name,
+                            "agent_id": agent_id,
+                            "query": capsule.canonical_name,
+                            "sidecar_path": os.path.join(os.path.expanduser("~/.context_palace/capsules"), f"{agent_id}.md"),
+                        },
+                    )
+                except Exception:
+                    pass  # sidecar refresh is best-effort; metadata is the source of truth
+                self.status_message = (
+                    f"Compacted {len(fuse_nodes)} blocks in Window '{agent_id}' -> {capsule.canonical_name} "
+                    f"(~{tokens_before} -> ~{tokens_after} tok; live transcript untouched)"
+                )
+                return {
+                    "status": "ok",
+                    "action": "dnd_compact_window",
+                    "agent_id": agent_id,
+                    "capsule": capsule.canonical_name,
+                    "fused": [n.canonical_name for n in fuse_nodes],
+                    "fused_count": len(fuse_nodes),
+                    "pinned_kept": pinned_names,
+                    "injected_concepts": new_injected,
+                    "tokens_before": tokens_before,
+                    "tokens_after": tokens_after,
                 }
 
         raise ValueError(f"Unsupported key action: {key!r}")

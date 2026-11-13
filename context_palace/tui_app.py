@@ -1583,6 +1583,8 @@ class BlocksScreen(Screen[None]):
         Binding("enter", "enter", "Open / Drop", show=False),
         Binding("i", "inject", "Inject", show=False),
         Binding("p", "pin", "Pin", show=False),
+        Binding("z", "compact", "Compact", show=False),
+        Binding("Z", "undo_compact", "Undo compact", show=False),
         Binding("f", "filter", "Filter", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
         *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
@@ -1806,7 +1808,7 @@ class BlocksScreen(Screen[None]):
             [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("esc", "Cancel")]
             if self.grabbed is not None
             else [("space", "Grab"), ("↑↓←→", "Move"), ("⏎", "Open"), ("i", "Inject"), ("1-9", "Target"),
-                  ("p", "Pin"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
+                  ("p", "Pin"), ("z", "Compact"), ("Z", "Undo"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
         )
         t = Text()
         for k, d in keys:
@@ -1917,6 +1919,33 @@ class BlocksScreen(Screen[None]):
             return
         self.tui.lake.pin_concept(b.name, not b.pinned)
         self.tui.status_message = f"{'Unpinned' if b.pinned else 'Pinned'} '{b.name}'"
+        self.reload()
+        self.render_all()
+
+    def action_compact(self) -> None:
+        """Fuse the target window's non-pinned injected blocks into one capsule (not its live transcript)."""
+        self._compaction("compact_window")
+
+    def action_undo_compact(self) -> None:
+        self._compaction("undo_compaction")
+
+    def _compaction(self, op: str) -> None:
+        well = self.target_well()
+        if well is None:
+            self.tui.status_message = "Pick a target window first (1-9 / arrows)"
+            self.render_all()
+            return
+        try:
+            res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": well.agent_id})
+            if op == "compact_window":
+                self.sel_node_id = None
+                msg = (f"Fused {res['fused_count']} blocks -> {res['capsule']} "
+                       f"(~{res['tokens_before']} -> ~{res['tokens_after']} tok) [Z] undo")
+            else:
+                msg = f"Undid compaction in {well.agent_id}: ~{res['tokens_before']} -> ~{res['tokens_after']} tok"
+            self.notify(msg, timeout=6)
+        except Exception as exc:
+            self.tui.status_message = f"Compaction: {exc}"
         self.reload()
         self.render_all()
 
