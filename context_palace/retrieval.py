@@ -225,8 +225,21 @@ class DualDirectionRetriever:
             ),
             f"- **Active Facts ({len(packed_nodes)} nodes, {len(packed_edges)} edges):**",
         ]
+        meta = session.metadata if isinstance(getattr(session, "metadata", None), dict) else {}
+        fidelity = meta.get("injected_fidelity") if isinstance(meta.get("injected_fidelity"), dict) else {}
         for n in packed_nodes:
             pin_badge = "[PINNED] " if n.pinned else ""
+            if fidelity.get(n.canonical_name) == "summary":
+                # Summary-fidelity drop: only the short topic + plain-English line, never the full value.
+                from context_palace.summarizer import summarize_concept
+
+                info = summarize_concept(n.canonical_name, n.active_value, n.summary, n.category)
+                lines.append(
+                    f"  - {pin_badge}**{n.canonical_name}** [`{n.category}`] (summary): "
+                    f"{info['short_topic']} — {info['plain_english']} "
+                    f"*(conf={n.confidence:.2f}, src={n.source_agent_id})*"
+                )
+                continue
             summary_suffix = f" ({n.summary})" if n.summary and n.summary != n.active_value else ""
             lines.append(
                 f"  - {pin_badge}**{n.canonical_name}** [`{n.category}`]: {n.active_value}{summary_suffix} "
