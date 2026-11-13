@@ -1,0 +1,520 @@
+"""
+Blocks view model + renderer for the Textual `BlocksScreen`.
+
+Every concept in the lake is a *block*: a coloured brick whose width is its token footprint.
+The lake is drawn as a wall of bricks (newest course on top, settled consensus at the bottom),
+and every live agent window is a well whose fill level is its real context utilisation, with the
+blocks injected into it stacked on top.
+
+Pure functions only (no Textual imports) so the layout and rendering can be unit tested.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from rich.style import Style
+from rich.text import Text
+
+# --------------------------------------------------------------------------- kinds
+# The lake's categories collapse into five block kinds (what sort of thought it is).
+KIND_OF_CATEGORY: Dict[str, str] = {
+    "architecture": "belief",
+    "entity": "belief",
+    "constraint": "belief",
+    "decision": "decision",
+    "task": "idea",
+    "config": "fact",
+    "test": "fact",
+    "tool": "fact",
+    "hook": "fact",
+    "security": "fact",
+}
+KINDS: Tuple[str, ...] = ("belief", "idea", "decision", "fact", "conflict")
+GLYPH: Dict[str, str] = {"belief": "◆", "idea": "✦", "decision": "▲", "fact": "■", "conflict": "✕"}
+
+# (hot bg, hot fg, cold bg, cold fg, glyph colour on the pane background)
+KIND_COLORS: Dict[str, Dict[str, Tuple[str, str, str, str, str]]] = {
+    "light": {
+        "belief": ("#2f7a57", "#f1f6ef", "#c6dccd", "#2b4a3a", "#2f7a57"),
+        "idea": ("#6a5aa8", "#f3f1fa", "#d5d0ea", "#40366a", "#6a5aa8"),
+        "decision": ("#a8741a", "#fbf6ec", "#e6d6b4", "#5a4210", "#a8741a"),
+        "fact": ("#2e6690", "#eef4f9", "#c6d6e3", "#22445e", "#2e6690"),
+        "conflict": ("#b0413e", "#fbefee", "#e8c9c7", "#6e2624", "#b0413e"),
+    },
+    "dark": {
+        "belief": ("#2d7a58", "#eaf6ef", "#173a2b", "#8fc4a8", "#5fbf92"),
+        "idea": ("#5e4fa0", "#efecfb", "#272247", "#b3a8e6", "#a596ec"),
+        "decision": ("#94661a", "#fbf3e3", "#3a2d12", "#dcc08a", "#e0aa4a"),
+        "fact": ("#2a5f88", "#e9f2fa", "#15293a", "#93b9d6", "#6aa8d8"),
+        "conflict": ("#9c3a37", "#fbeceb", "#3d1a19", "#e0a3a0", "#e07470"),
+    },
+}
+WARN = {"light": "#b0413e", "dark": "#e07470"}
+
+HOT_SECONDS = 24 * 3600          # blocks touched in the last day stay "hot" (full colour)
+COMPACT_AT = 0.80                # matches AgentSession.needs_compaction
+MIN_W, MAX_W = 12, 46            # brick width clamp (cells)
+LABEL_W = 34                     # names up to 30 chars are never truncated
+
+
+def kind_for(category: str, conflicted: bool = False) -> str:
+    if conflicted:
+        return "conflict"
+    return KIND_OF_CATEGORY.get((category or "").strip().lower(), "belief")
+
+
+def estimate_tokens(text: str) -> int:
+    """~4 characters per token, the usual rough estimate for English + code."""
+    return max(1, math.ceil(len(text or "") / 4))
+
+
+def brick_width(tokens: int) -> int:
+    """Width grows with the log of the token footprint so tiny and huge blocks both stay legible."""
+    w = MIN_W + round(6 * math.log2(max(tokens, 32) / 32))
+    return max(MIN_W, min(MAX_W, w))
+
+
+def fmt_tokens(tokens: int) -> str:
+    if tokens >= 1000:
+        return f"{tokens / 1000:.1f}K"
+    return str(tokens)
+
+
+def fmt_age(seconds: float) -> str:
+    s = max(0.0, seconds)
+    if s < 300:
+        return "now"
+    if s < 3600:
+        return f"{int(s // 60)}m"
+    if s < 86400:
+        return f"{int(s // 3600)}h"
+    if s < 7 * 86400:
+        return f"{int(s // 86400)}d"
+    if s < 30 * 86400:
+        return f"{int(s // (7 * 86400))}w"
+    return f"{int(s // (30 * 86400))}mo"
+
+
+# --------------------------------------------------------------------------- model
+@dataclass
+class Block:
+    node_id: str
+    name: str
+    kind: str
+    category: str
+    tokens: int
+    confidence: float
+    pinned: bool
+    updated_at: float
+    hot: bool
+    value: str = ""
+    summary: str = ""
+
+    @property
+    def width(self) -> int:
+        # token-sized, but never so narrow that the name is unreadable
+        return max(brick_width(self.tokens), min(len(self.name) + 4, LABEL_W))
+
+
+@dataclass
+class Placed:
+    x: int
+    w: int
+    block: Block
+
+
+@dataclass
+class Well:
+    key: str
+    agent_id: str
+    model_id: str
+    used: int
+    max_tokens: int
+    injected: List[str] = field(default_factory=list)
+
+    @property
+    def pct(self) -> float:
+        return (self.used / self.max_tokens) if self.max_tokens > 0 else 0.0
+
+    @property
+    def hot(self) -> bool:
+        return self.pct >= COMPACT_AT
+
+
+def build_blocks(
+    nodes: Iterable[Any],
+    conflicted_node_ids: Optional[Set[str]] = None,
+    now: Optional[float] = None,
+    kind_filter: Optional[str] = None,
+) -> List[Block]:
+    """Concepts → blocks, newest first (the top of the wall)."""
+    now = time.time() if now is None else now
+    conflicted = conflicted_node_ids or set()
+    out: List[Block] = []
+    for n in nodes:
+        is_conf = n.node_id in conflicted
+        kind = kind_for(n.category, is_conf)
+        if kind_filter and kind != kind_filter:
+            continue
+        text = " ".join(x for x in (n.canonical_name, n.active_value, getattr(n, "summary", "")) if x)
+        updated = float(n.updated_at or n.created_at or 0.0)
+        hot = bool(n.pinned or is_conf or (now - updated) < HOT_SECONDS)
+        out.append(
+            Block(
+                node_id=n.node_id,
+                name=n.canonical_name,
+                kind=kind,
+                category=n.category,
+                tokens=estimate_tokens(text),
+                confidence=float(n.confidence),
+                pinned=bool(n.pinned),
+                updated_at=updated,
+                hot=hot,
+                value=n.active_value or "",
+                summary=getattr(n, "summary", "") or "",
+            )
+        )
+    out.sort(key=lambda b: b.updated_at, reverse=True)
+    return out
+
+
+def layout_wall(blocks: Sequence[Block], width: int) -> List[List[Placed]]:
+    """Lay blocks left→right into courses; the last brick of a course stretches to close it."""
+    courses: List[List[Placed]] = []
+    cur: List[Placed] = []
+    used = 0
+    width = max(MIN_W, width)
+    for b in blocks:
+        bw = min(b.width, width)
+        if cur and used + bw > width:
+            courses.append(cur)
+            cur, used = [], 0
+        cur.append(Placed(used, bw, b))
+        used += bw + 1
+    if cur:
+        courses.append(cur)
+    for c in courses:
+        last = c[-1]
+        slack = width - (last.x + last.w)
+        if slack > 0:
+            c[-1] = Placed(last.x, last.w + slack, last.block)
+    return courses
+
+
+def build_wells(sessions: Iterable[Any]) -> List[Well]:
+    """Live agent windows → wells, keyed 1..9 in a stable order (highest utilisation first)."""
+    ss = sorted(sessions, key=lambda s: (-(s.used_tokens / s.max_context_tokens if s.max_context_tokens else 0), s.agent_id))
+    wells: List[Well] = []
+    for i, s in enumerate(ss[:9], start=1):
+        meta = s.metadata if isinstance(getattr(s, "metadata", None), dict) else {}
+        wells.append(
+            Well(
+                key=str(i),
+                agent_id=s.agent_id,
+                model_id=s.model_id,
+                used=int(s.used_tokens),
+                max_tokens=int(s.max_context_tokens),
+                injected=list(meta.get("injected_concepts") or []),
+            )
+        )
+    return wells
+
+
+def neighbor(courses: Sequence[Sequence[Placed]], pos: Tuple[int, int], move: str) -> Tuple[int, int]:
+    """Arrow-key navigation over the wall. pos = (course index, brick index)."""
+    if not courses:
+        return (0, 0)
+    ci, bi = pos
+    ci = max(0, min(ci, len(courses) - 1))
+    bi = max(0, min(bi, len(courses[ci]) - 1))
+    if move == "left":
+        return (ci, max(0, bi - 1))
+    if move == "right":
+        return (ci, min(len(courses[ci]) - 1, bi + 1))
+    if move in ("up", "down"):
+        nci = ci - 1 if move == "up" else ci + 1
+        if not 0 <= nci < len(courses):
+            return (ci, bi)
+        p = courses[ci][bi]
+        mid = p.x + p.w / 2
+        best = min(range(len(courses[nci])), key=lambda j: abs(courses[nci][j].x + courses[nci][j].w / 2 - mid))
+        return (nci, best)
+    return (ci, bi)
+
+
+# --------------------------------------------------------------------------- rendering
+class CellGrid:
+    """A tiny terminal canvas: one glyph + one Rich style per cell, exported as Rich Text."""
+
+    def __init__(self, width: int, height: int, base: Style) -> None:
+        self.w, self.h = max(1, width), max(1, height)
+        self.base = base
+        self.ch = [[" "] * self.w for _ in range(self.h)]
+        self.st: List[List[Style]] = [[base] * self.w for _ in range(self.h)]
+
+    def put(self, x: int, y: int, s: str, style: Optional[Style] = None) -> None:
+        if not 0 <= y < self.h:
+            return
+        for i, c in enumerate(s):
+            xx = x + i
+            if 0 <= xx < self.w:
+                self.ch[y][xx] = c
+                if style is not None:
+                    self.st[y][xx] = style
+
+    def fill(self, x: int, y: int, w: int, h: int, style: Style, char: str = " ") -> None:
+        for yy in range(y, y + h):
+            self.put(x, yy, char * max(0, w), style)
+
+    def to_text(self) -> Text:
+        out = Text(no_wrap=True, overflow="crop")
+        for y in range(self.h):
+            run, run_style = "", None
+            for x in range(self.w):
+                st = self.st[y][x]
+                if run_style is None or st == run_style:
+                    run += self.ch[y][x]
+                    run_style = st
+                else:
+                    out.append(run, run_style)
+                    run, run_style = self.ch[y][x], st
+            if run:
+                out.append(run, run_style)
+            if y < self.h - 1:
+                out.append("\n", self.base)
+        return out
+
+
+def _st(fg: str, bg: str, bold: bool = False, meta: Optional[Dict[str, Any]] = None) -> Style:
+    s = Style(color=fg, bgcolor=bg, bold=bold)
+    if meta:
+        s = s + Style(meta=meta)
+    return s
+
+
+def _click_meta(action: str, *args: Any, **extra: Any) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {"@click": (f"screen.{action}", tuple(args)) if args else f"screen.{action}"}
+    meta.update(extra)
+    return meta
+
+
+def draw_brick(
+    g: CellGrid,
+    x: int,
+    y: int,
+    w: int,
+    block: Block,
+    mode: str,
+    bg: str,
+    ink: str,
+    state: str = "auto",
+    rows: int = 2,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    hb, hf, cb, cf, gc = KIND_COLORS[mode][block.kind]
+    if state == "auto":
+        state = "hot" if block.hot else "cold"
+    if state == "hole":
+        dash = _st(gc, bg, meta=meta)
+        g.put(x, y, "┌" + "┄" * max(0, w - 2) + "┐", dash)
+        if rows > 1:
+            g.put(x, y + 1, "└" + "┄" * max(0, w - 2) + "┘", dash)
+        g.put(x + 2, y, " lifted ", _st(gc, bg, True, meta))
+        return
+    if state == "selected":
+        bgc, fgc, glc = ink, bg, gc
+    elif state == "hot":
+        bgc, fgc, glc = hb, hf, hf
+    else:
+        bgc, fgc, glc = cb, cf, cf
+    g.fill(x, y, w, rows, _st(fgc, bgc, meta=meta))
+    label = block.name if len(block.name) <= w - 4 else block.name[: max(1, w - 5)] + "…"
+    g.put(x + 1, y, GLYPH[block.kind], _st(glc if state != "selected" else gc, bgc, True, meta))
+    g.put(x + 3, y, label, _st(fgc, bgc, state != "cold", meta))
+    if rows > 1:
+        meta_txt = f"{fmt_tokens(block.tokens)}  {block.confidence:.2f}"
+        if block.pinned:
+            meta_txt += "  ● pin"
+        dim = _blend(fgc, bgc, 0.3)
+        if w - 4 >= len(meta_txt):
+            g.put(x + 3, y + 1, meta_txt, _st(dim, bgc, meta=meta))
+        elif w - 4 >= 5:
+            g.put(x + 3, y + 1, fmt_tokens(block.tokens), _st(dim, bgc, meta=meta))
+
+
+def _blend(c1: str, c2: str, t: float) -> str:
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(a[i] + (b[i] - a[i]) * t):02x}" for i in range(3))
+
+
+def render_lake(
+    courses: Sequence[Sequence[Placed]],
+    width: int,
+    height: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+    selected: Optional[Tuple[int, int]] = None,
+    lifted_node_id: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Text:
+    """The wall: newest course on top, bedrock at the bottom; sits on the floor when it is short."""
+    now = time.time() if now is None else now
+    gutter = 10
+    rows_needed = 3 * len(courses)
+    h = max(height, rows_needed)
+    g = CellGrid(width, h, Style(color=ink, bgcolor=bg))
+    top = max(0, h - rows_needed)
+    if not courses:
+        g.put(2, max(0, h // 2), "(lake is empty — run `context-palace scan-agents --ingest` or [c] Create)", _st(ink45, bg))
+        return g.to_text()
+    for ci, course in enumerate(courses):
+        y = top + ci * 3
+        last = ci == len(courses) - 1 and len(courses) > 1
+        age = "bedrock" if last else fmt_age(now - max(p.block.updated_at for p in course))
+        g.put(0, y, f"{age:>8}", _st(ink45, bg))
+        g.put(gutter - 1, y, "┤", _st(ink16, bg))
+        if ci < len(courses) - 1:
+            g.put(gutter - 1, y + 1, "│", _st(ink16, bg))
+            g.put(gutter - 1, y + 2, "│", _st(ink16, bg))
+        for bi, p in enumerate(course):
+            state = "auto"
+            if selected == (ci, bi):
+                state = "selected"
+            if lifted_node_id and p.block.node_id == lifted_node_id:
+                state = "hole"
+            draw_brick(g, gutter + p.x, y, p.w, p.block, mode, bg, ink, state,
+                       meta=_click_meta("click_block", ci, bi, block=f"{ci}:{bi}"))
+    return g.to_text()
+
+
+def render_wells(
+    wells: Sequence[Well],
+    blocks_by_name: Dict[str, Block],
+    width: int,
+    height: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+    target_key: Optional[str] = None,
+    ghost: Optional[Block] = None,
+    max_wells: int = 3,
+) -> Text:
+    """Top wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
+    warn = WARN[mode]
+    g = CellGrid(width, height, Style(color=ink, bgcolor=bg))
+    if not wells:
+        g.put(1, 1, "(no live agent windows — launch `agy` or `claude`, then [m] refresh)", _st(ink45, bg))
+        return g.to_text()
+    shown = list(wells[:max_wells])
+    rest = list(wells[max_wells:])
+    extra_rows = (len(rest) + 1) if rest else 0
+    ww = max(14, min(26, width // max(1, len(shown))))
+    well_h = max(6, height - 7 - extra_rows)   # header 2 rows + footer 3 rows + spacing
+    for wi, wl in enumerate(shown):
+        wx = wi * ww
+        is_t = target_key == wl.key
+        meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
+        key_st = _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta)
+        g.put(wx, 0, f"[{wl.key}]", key_st)
+        g.put(wx + 4, 0, wl.agent_id[: ww - 6], _st(ink, bg, True, meta))
+        g.put(wx, 1, wl.model_id[: ww - 2], _st(ink45, bg, meta=meta))
+        col = ink if is_t else (warn if wl.hot else ink45)
+        top_y, inner_w, inner_h = 3, ww - 3, well_h - 2
+        h_line, v_line = ("═", "║") if is_t else ("━", "┃") if wl.hot else ("─", "│")
+        corners = ("╔", "╗", "╚", "╝") if is_t else ("┏", "┓", "┗", "┛") if wl.hot else ("╭", "╮", "╰", "╯")
+        bst = _st(col, bg, meta=meta)
+        g.put(wx, top_y, corners[0] + h_line * inner_w + corners[1], bst)
+        for yy in range(top_y + 1, top_y + well_h - 1):
+            g.put(wx, yy, v_line, bst)
+            g.put(wx + inner_w + 1, yy, v_line, bst)
+            g.put(wx + 1, yy, " " * inner_w, _st(ink, bg, meta=meta))
+        g.put(wx, top_y + well_h - 1, corners[2] + h_line * inner_w + corners[3], bst)
+        # fill: real utilisation; injected blocks are the newest rows on top, the rest is session context
+        rows_filled = min(inner_h, round(inner_h * wl.pct))
+        floor_y = top_y + well_h - 2
+        inj = [blocks_by_name[n] for n in wl.injected if n in blocks_by_name]
+        n_inj = min(len(inj), rows_filled)
+        for r in range(rows_filled):
+            yy = floor_y - r
+            from_top = rows_filled - 1 - r
+            if from_top < n_inj:
+                b = inj[from_top]
+                hb, hf, *_ = KIND_COLORS[mode][b.kind]
+                bm = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
+                g.fill(wx + 1, yy, inner_w, 1, _st(hf, hb, meta=bm))
+                g.put(wx + 1, yy, GLYPH[b.kind], _st(hf, hb, True, bm))
+                g.put(wx + 3, yy, b.name[: inner_w - 3], _st(hf, hb, False, bm))
+            else:
+                g.fill(wx + 1, yy, inner_w, 1, _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
+        ctx_rows = rows_filled - n_inj
+        if ctx_rows >= 3:
+            g.put(wx + 2, floor_y - (ctx_rows // 2), "session context"[: inner_w - 2],
+                  _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
+        # 80% compaction line
+        ly = floor_y - int(inner_h * COMPACT_AT)
+        lc = warn if wl.hot else ink45
+        for xx in range(wx + 1, wx + 1 + inner_w):
+            cur = g.st[ly][xx]
+            g.put(xx, ly, "┄", Style(color=lc, bgcolor=cur.bgcolor, meta=cur.meta))
+        g.put(wx + inner_w - 3, ly - 1 if ly - 1 > top_y else ly, "80%", _st(lc, bg, True, meta))
+        # ghost landing preview while carrying a block
+        if is_t and ghost is not None:
+            gy = floor_y - rows_filled
+            if gy > top_y:
+                gc = KIND_COLORS[mode][ghost.kind][4]
+                g.fill(wx + 1, gy, inner_w, 1, _st(gc, bg, meta=meta), "░")
+                g.put(wx + 2, gy, f" lands here +{fmt_tokens(ghost.tokens)} "[: inner_w - 1], _st(bg, gc, True, meta))
+                for yy in range(top_y + 1, gy):
+                    g.put(wx + 1, yy, "┊", _st(gc, bg, meta=meta))
+                    g.put(wx + inner_w, yy, "┊", _st(gc, bg, meta=meta))
+        fy = top_y + well_h
+        pct_txt = f"{wl.pct * 100:.0f}%"
+        g.put(wx, fy, f"{fmt_tokens(wl.used)}/{fmt_tokens(wl.max_tokens)}", _st(ink, bg, True))
+        g.put(wx + inner_w + 2 - len(pct_txt), fy, pct_txt, _st(warn if wl.hot else ink, bg, True))
+        bar_w = inner_w + 2
+        filled = round(bar_w * min(1.0, wl.pct))
+        g.put(wx, fy + 1, "━" * filled, _st(warn if wl.hot else ink, bg))
+        g.put(wx + filled, fy + 1, "━" * (bar_w - filled), _st(ink16, bg))
+        if wl.hot:
+            g.put(wx, fy + 2, " COMPACT NOW ", _st(bg, ink, True))
+        else:
+            g.put(wx, fy + 2, "( HEALTHY )", _st(ink45, bg))
+    if rest:
+        oy = height - len(rest)
+        g.put(0, oy - 1, "─" * width, _st(ink16, bg))
+        for i, wl in enumerate(rest):
+            yy = oy + i
+            meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
+            is_t = target_key == wl.key
+            g.put(0, yy, f"[{wl.key}]", _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta))
+            g.put(4, yy, f"{wl.agent_id[:20]:<21}{wl.model_id[:16]:<17}", _st(ink, bg, meta=meta))
+            bar_w = max(4, min(18, width - 56))
+            filled = round(bar_w * min(1.0, wl.pct))
+            g.put(42, yy, "━" * filled, _st(warn if wl.hot else ink, bg, meta=meta))
+            g.put(42 + filled, yy, "━" * (bar_w - filled), _st(ink16, bg, meta=meta))
+            g.put(43 + bar_w, yy, f"{wl.pct * 100:.0f}%", _st(warn if wl.hot else ink, bg, True, meta))
+            if wl.hot:
+                g.put(48 + bar_w, yy, " COMPACT NOW ", _st(bg, ink, True, meta))
+    return g.to_text()
+
+
+def drop_preview(block: Block, well: Well) -> Tuple[str, bool]:
+    """Human readout of what a drop would do to the target window."""
+    after = (well.used + block.tokens) / well.max_tokens if well.max_tokens else 0.0
+    fits = after < COMPACT_AT
+    line = (
+        f"{block.name} → [{well.key}] {well.agent_id}  ·  +{fmt_tokens(block.tokens)} tok  ·  "
+        f"{well.pct * 100:.2f}% → {after * 100:.2f}%  ·  "
+        + ("fits under 80%" if fits else "over the 80% compaction line")
+    )
+    return line, fits

@@ -21,7 +21,8 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
+from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.summarizer import (
@@ -1478,6 +1479,738 @@ class DragDropStudioScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+# ============================================================================ Blocks view
+BLOCKS_CSS = f"""
+BlocksScreen {{
+    background: {DARK_BG};
+    color: {DARK_INK};
+    padding: 0 1;
+}}
+BlocksScreen.theme-light {{
+    background: {LIGHT_BG};
+    color: {LIGHT_INK};
+}}
+#blocks-window {{
+    background: {DARK_BG};
+    border: round {DARK_INK};
+    padding: 0 1;
+    height: 1fr;
+}}
+BlocksScreen.theme-light #blocks-window {{
+    background: {LIGHT_BG};
+    border: round {LIGHT_INK};
+}}
+#blocks-header {{
+    height: 2;
+    margin-bottom: 1;
+}}
+#blocks-body {{
+    height: 1fr;
+}}
+.bpane {{
+    background: {DARK_BG};
+    border: round {DARK_INK};
+    border-title-color: {DARK_INK};
+    border-subtitle-color: {DARK_INK_45};
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: {DARK_INK_45};
+    scrollbar-background: {DARK_BG};
+}}
+BlocksScreen.theme-light .bpane {{
+    background: {LIGHT_BG};
+    border: round {LIGHT_INK};
+    border-title-color: {LIGHT_INK};
+    border-subtitle-color: {LIGHT_INK_45};
+    scrollbar-color: {LIGHT_INK_45};
+    scrollbar-background: {LIGHT_BG};
+}}
+#blocks-lake-pane {{
+    width: 8fr;
+    margin-right: 1;
+}}
+#blocks-win-pane {{
+    width: 5fr;
+}}
+.bpane Static {{
+    background: {DARK_BG};
+}}
+BlocksScreen.theme-light .bpane Static {{
+    background: {LIGHT_BG};
+}}
+#blocks-inspector {{
+    height: 5;
+    border: round {DARK_INK_45};
+    border-title-color: {DARK_INK_45};
+    padding: 0 1;
+}}
+BlocksScreen.theme-light #blocks-inspector {{
+    border: round {LIGHT_INK_45};
+    border-title-color: {LIGHT_INK_45};
+}}
+#blocks-footer {{
+    height: 2;
+    border-top: solid {DARK_INK_16};
+}}
+BlocksScreen.theme-light #blocks-footer {{
+    border-top: solid {LIGHT_INK_16};
+}}
+"""
+
+BLOCK_CONTESTED_SECONDS = 24 * 3600  # a ConflictResolutionEvent marks a block contested for a day
+
+
+class BlocksScreen(Screen[None]):
+    """
+    `[b] Blocks` — every lake concept as a coloured brick (width = token footprint) on a wall where
+    new blocks land on top and settled consensus sinks to the bedrock; every live agent window as a
+    well whose fill is its real utilisation. Pick a block up with `space`, choose a window with
+    `1-9` / `←→`, drop with `⏎` (same `dnd lake_to_window` injection as the Drag & Drop studio).
+    Mouse: click a brick to select it (click again to open), drag it onto a well to drop.
+    """
+
+    DEFAULT_CSS = BLOCKS_CSS
+    ALLOW_SELECT = False
+
+    BINDINGS = [
+        Binding("escape", "back", "Back", show=False),
+        Binding("b", "close", "Palace", show=False),
+        Binding("up", "move('up')", show=False),
+        Binding("down", "move('down')", show=False),
+        Binding("left", "move('left')", show=False),
+        Binding("right", "move('right')", show=False),
+        Binding("space", "grab", "Grab", show=False),
+        Binding("enter", "enter", "Open / Drop", show=False),
+        Binding("i", "inject", "Inject", show=False),
+        Binding("p", "pin", "Pin", show=False),
+        Binding("f", "filter", "Filter", show=False),
+        Binding("k", "toggle_theme", "Theme", show=False),
+        *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
+    ]
+
+    def __init__(self, tui: Any, refresh_seconds: float = 0.0) -> None:
+        super().__init__()
+        self.tui = tui
+        self.refresh_seconds = refresh_seconds
+        self.blocks: List[Any] = []
+        self.courses: List[List[Any]] = []
+        self.wells: List[Any] = []
+        self.sel: Tuple[int, int] = (0, 0)
+        self.sel_node_id: Optional[str] = None
+        self.grabbed: Optional[Any] = None
+        self.target_key: Optional[str] = None
+        self.kind_filter: Optional[str] = None
+        self._mouse_block: Optional[Tuple[int, int]] = None
+        self._mouse_dragging = False
+
+    # ------------------------------------------------------------------ layout
+    def compose(self) -> ComposeResult:
+        with Vertical(id="blocks-window"):
+            yield Static(id="blocks-header")
+            with Horizontal(id="blocks-body"):
+                with VerticalScroll(classes="bpane", id="blocks-lake-pane"):
+                    yield Static(id="blocks-lake")
+                with Vertical(classes="bpane", id="blocks-win-pane"):
+                    yield Static(id="blocks-windows")
+            yield Static(id="blocks-inspector")
+            yield Static(id="blocks-footer")
+
+    def on_mount(self) -> None:
+        self._sync_theme()
+        self.query_one("#blocks-lake-pane").border_title = "UNIVERSAL CONTEXT · blocks"
+        self.query_one("#blocks-win-pane").border_title = "CONTEXT WINDOWS · drop targets"
+        self.query_one("#blocks-inspector").border_title = "SELECTED"
+        # Bricks carry @click actions; keep Textual from restyling them as underlined links.
+        for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-footer"):
+            self.query_one(wid).auto_links = False
+        self.reload()
+        self.call_after_refresh(self.render_all)
+        if self.refresh_seconds and self.refresh_seconds > 0:
+            self.set_interval(self.refresh_seconds, self._tick)
+
+    def on_resize(self, event: Any) -> None:
+        self.call_after_refresh(self.render_all)
+
+    def _tick(self) -> None:
+        if self.grabbed is None and not self._mouse_dragging:
+            self.reload()
+            self.render_all()
+
+    @property
+    def theme_name(self) -> str:
+        return getattr(self.tui, "theme_mode", "dark")
+
+    def _sync_theme(self) -> None:
+        self.set_class(self.theme_name == "light", "theme-light")
+
+    # ------------------------------------------------------------------ data
+    def reload(self) -> None:
+        import time as _time
+
+        from context_palace.blocks import build_blocks, build_wells
+
+        lake = self.tui.lake
+        nodes = lake.list_concepts(include_tombstoned=False) if hasattr(lake, "list_concepts") else []
+        now = _time.time()
+        contested: set = set()
+        if hasattr(lake, "list_conflict_events"):
+            for ev in lake.list_conflict_events():
+                if now - float(ev.resolved_at or 0) < BLOCK_CONTESTED_SECONDS:
+                    contested.add(ev.node_id)
+        self.blocks = build_blocks(nodes, contested, now=now, kind_filter=self.kind_filter)
+        self._all_blocks = build_blocks(nodes, contested, now=now) if self.kind_filter else self.blocks
+        self.wells = build_wells(self.tui._fetch_agent_sessions())
+        keys = {w.key for w in self.wells}
+        if self.target_key not in keys:
+            preferred = getattr(self.tui, "selected_agent_id", None)
+            match = next((w.key for w in self.wells if w.agent_id == preferred), None)
+            self.target_key = match or (self.wells[0].key if self.wells else None)
+
+    def _lake_size(self) -> Tuple[int, int]:
+        pane = self.query_one("#blocks-lake-pane")
+        w, h = pane.content_size.width, pane.content_size.height
+        return max(30, w - 1), max(6, h)
+
+    def _win_size(self) -> Tuple[int, int]:
+        pane = self.query_one("#blocks-win-pane")
+        return max(20, pane.content_size.width), max(12, pane.content_size.height)
+
+    def _relayout(self) -> None:
+        from context_palace.blocks import layout_wall
+
+        lw, _ = self._lake_size()
+        self.courses = layout_wall(self.blocks, lw - 10)
+        if self.sel_node_id:
+            for ci, course in enumerate(self.courses):
+                for bi, p in enumerate(course):
+                    if p.block.node_id == self.sel_node_id:
+                        self.sel = (ci, bi)
+                        return
+        if self.courses:
+            ci = max(0, min(self.sel[0], len(self.courses) - 1))
+            bi = max(0, min(self.sel[1], len(self.courses[ci]) - 1))
+            self.sel = (ci, bi)
+            self.sel_node_id = self.courses[ci][bi].block.node_id
+
+    def selected_block(self) -> Optional[Any]:
+        if not self.courses:
+            return None
+        ci, bi = self.sel
+        if 0 <= ci < len(self.courses) and 0 <= bi < len(self.courses[ci]):
+            return self.courses[ci][bi].block
+        return None
+
+    def target_well(self) -> Optional[Any]:
+        return next((w for w in self.wells if w.key == self.target_key), None)
+
+    # ------------------------------------------------------------------ render
+    def render_all(self) -> None:
+        from context_palace.blocks import render_lake, render_wells
+
+        if not self.is_mounted:
+            return
+        self._sync_theme()
+        th = get_theme(self.theme_name)
+        self._relayout()
+        lw, lh = self._lake_size()
+        self.query_one("#blocks-lake", Static).update(
+            render_lake(
+                self.courses, lw, lh, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                selected=None if self.grabbed else self.sel,
+                lifted_node_id=self.grabbed.node_id if self.grabbed else None,
+            )
+        )
+        n_all = len(getattr(self, "_all_blocks", self.blocks))
+        tok_all = sum(b.tokens for b in getattr(self, "_all_blocks", self.blocks))
+        from context_palace.blocks import fmt_tokens
+
+        self.query_one("#blocks-lake-pane").border_subtitle = (
+            f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · newest on top"
+        )
+        ww, wh = self._win_size()
+        by_name = {b.name: b for b in getattr(self, "_all_blocks", self.blocks)}
+        self.query_one("#blocks-windows", Static).update(
+            render_wells(self.wells, by_name, ww, wh, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                         target_key=self.target_key, ghost=self.grabbed)
+        )
+        self.query_one("#blocks-header", Static).update(self._header(th))
+        self.query_one("#blocks-inspector", Static).update(self._inspector(th))
+        self.query_one("#blocks-footer", Static).update(self._footer(th))
+
+    def _header(self, th: Any) -> Any:
+        from context_palace.blocks import GLYPH, KIND_COLORS, KINDS
+
+        top = Table.grid(expand=True)
+        top.add_column(justify="left")
+        top.add_column(justify="right")
+        left = Text()
+        left.append("Context Palace", style=th.s_strong)
+        left.append("  /  Blocks", style=th.s_45)
+        if self.grabbed is not None:
+            hb = KIND_COLORS[self.theme_name][self.grabbed.kind][0]
+            wl = self.target_well()
+            left.append("   ")
+            left.append(" GRAB ", style=Style(color=th.bg, bgcolor=hb, bold=True))
+            left.append(f" {self.grabbed.name} → ", style=th.s_strong)
+            left.append(f"[{wl.key}] {wl.agent_id}" if wl else "(no window)", style=th.s_strong)
+        tabs = Text()
+        tabs.append(" Palace ", style=_modal_click(th.s_45, "close"))
+        tabs.append("  ")
+        tabs.append(" Blocks ", style=Style(color=th.bg, bgcolor=th.ink, bold=True))
+        tabs.append("   LIVE · context-palace tui", style=th.s_ink)
+        top.add_row(left, tabs)
+        legend = Text()
+        for k in KINDS:
+            gc = KIND_COLORS[self.theme_name][k][4]
+            on = self.kind_filter in (None, k)
+            n = sum(1 for b in getattr(self, "_all_blocks", self.blocks) if b.kind == k)
+            legend.append(GLYPH[k] + " ", style=Style(color=gc if on else th.ink_28, bold=True))
+            legend.append(f"{k} {n}", style=(th.s_strong if self.kind_filter == k else th.s_ink) if on else th.s_28)
+            legend.append("   ")
+        legend.append("longer brick = more tokens (≈4 chars/tok, log scale)", style=th.s_45)
+        if self.kind_filter:
+            legend.append(f"   · filter: {self.kind_filter} [f]", style=th.s_strong)
+        return Group(top, legend)
+
+    def _inspector(self, th: Any) -> Any:
+        from context_palace.blocks import GLYPH, KIND_COLORS, drop_preview, fmt_age, fmt_tokens
+
+        import time as _time
+
+        b = self.grabbed or self.selected_block()
+        if b is None:
+            return Text("Nothing selected — the lake is empty or filtered out ([f] to change filter).", style=th.s_45)
+        gc = KIND_COLORS[self.theme_name][b.kind][4]
+        shape, cat_label = get_category_shape(b.category)
+        l1 = Text()
+        l1.append(f"{GLYPH[b.kind]} {b.kind.upper()}", style=Style(color=gc, bold=True))
+        l1.append(f"  {b.name}", style=th.s_strong)
+        l1.append(f"   {shape} {cat_label.lower()}", style=th.s_45)
+        if b.pinned:
+            l1.append("   ● pinned", style=th.s_strong)
+        l2 = Text(
+            f"conf {b.confidence:.2f}   footprint ~{fmt_tokens(b.tokens)} tok   updated {fmt_age(_time.time() - b.updated_at)} ago",
+            style=th.s_45,
+        )
+        wl = self.target_well()
+        if self.grabbed is not None and wl is not None:
+            line, fits = drop_preview(b, wl)
+            l3 = Text(line, style=th.s_strong if fits else Style(color=KIND_COLORS[self.theme_name]["conflict"][4], bold=True))
+        else:
+            body = (b.value or b.summary or "").replace("\n", " ")
+            l3 = Text(f"“{body[:400]}”" if body else "(no value)", style=th.s_ink, overflow="ellipsis", no_wrap=True)
+        return Group(l1, l2, l3)
+
+    def _footer(self, th: Any) -> Text:
+        keys = (
+            [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("esc", "Cancel")]
+            if self.grabbed is not None
+            else [("space", "Grab"), ("↑↓←→", "Move"), ("⏎", "Open"), ("i", "Inject"), ("1-9", "Target"),
+                  ("p", "Pin"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
+        )
+        t = Text()
+        for k, d in keys:
+            t.append("[", style=th.s_45)
+            t.append(k, style=th.s_strong)
+            t.append("] ", style=th.s_45)
+            t.append(d + "  ", style=th.s_ink)
+        msg = getattr(self.tui, "status_message", "")
+        if msg:
+            t.append("│ " + msg[:90], style=th.s_45)
+        return t
+
+    # ------------------------------------------------------------------ actions
+    def action_move(self, direction: str) -> None:
+        from context_palace.blocks import neighbor
+
+        if self.grabbed is not None:
+            if direction in ("left", "right") and self.wells:
+                keys = [w.key for w in self.wells]
+                i = keys.index(self.target_key) if self.target_key in keys else 0
+                i = (i + (1 if direction == "right" else -1)) % len(keys)
+                self.target_key = keys[i]
+                self.render_all()
+            return
+        self.sel = neighbor(self.courses, self.sel, direction)
+        b = self.selected_block()
+        self.sel_node_id = b.node_id if b else None
+        self.render_all()
+        self._scroll_to_selection()
+
+    def _scroll_to_selection(self) -> None:
+        try:
+            pane = self.query_one("#blocks-lake-pane", VerticalScroll)
+            _, lh = self._lake_size()
+            rows = 3 * len(self.courses)
+            top = max(0, lh - rows)
+            y = top + self.sel[0] * 3
+            pane.scroll_to(y=max(0, y - lh // 2), animate=False)
+        except Exception:
+            pass
+
+    def action_grab(self) -> None:
+        if self.grabbed is not None:
+            self.grabbed = None
+        else:
+            self.grabbed = self.selected_block()
+            if self.grabbed is not None and not self.wells:
+                self.tui.status_message = "No live agent windows to drop into — [m] Models refreshes them"
+        self.render_all()
+
+    def action_target(self, key: str) -> None:
+        if any(w.key == key for w in self.wells):
+            self.target_key = key
+            wl = self.target_well()
+            if wl is not None:
+                self.tui.selected_agent_id = wl.agent_id
+        self.render_all()
+
+    def action_enter(self) -> None:
+        if self.grabbed is not None:
+            self._drop(self.grabbed, self.target_well())
+        else:
+            self.action_open()
+
+    def action_inject(self) -> None:
+        b = self.grabbed or self.selected_block()
+        self._drop(b, self.target_well())
+
+    def _drop(self, block: Optional[Any], well: Optional[Any]) -> None:
+        if block is None or well is None:
+            self.tui.status_message = "Pick a block and a target window first"
+            self.render_all()
+            return
+        try:
+            res = self.tui.execute_key_action(
+                "dnd", {"op": "lake_to_window", "node_id_or_name": block.name, "agent_id": well.agent_id}
+            )
+            self.tui.last_output = [
+                f"palace$ dnd {block.name} ──► {well.agent_id}",
+                f"  injected '{res.get('short_topic', block.name)}' into live window {well.agent_id}",
+            ]
+            self.notify(f"Injected {block.name} → {well.agent_id}", timeout=3)
+        except Exception as exc:  # keep the screen alive on lake errors
+            self.tui.status_message = f"Drop failed: {exc}"
+        self.grabbed = None
+        self.reload()
+        self.render_all()
+
+    def action_open(self) -> None:
+        b = self.selected_block()
+        if b is None:
+            return
+
+        def _done(result: Optional[str]) -> None:
+            if result == "inject":
+                self._drop(self.selected_block(), self.target_well())
+            elif result == "grab":
+                self.action_grab()
+            else:
+                self.reload()
+                self.render_all()
+
+        self.app.push_screen(BlockDetailScreen(self.tui, b.node_id, self.target_well()), _done)
+
+    def action_pin(self) -> None:
+        b = self.selected_block()
+        if b is None or not hasattr(self.tui.lake, "pin_concept"):
+            return
+        self.tui.lake.pin_concept(b.name, not b.pinned)
+        self.tui.status_message = f"{'Unpinned' if b.pinned else 'Pinned'} '{b.name}'"
+        self.reload()
+        self.render_all()
+
+    def action_filter(self) -> None:
+        from context_palace.blocks import KINDS
+
+        order = [None, *KINDS]
+        self.kind_filter = order[(order.index(self.kind_filter) + 1) % len(order)]
+        self.sel_node_id = None
+        self.sel = (0, 0)
+        self.reload()
+        self.render_all()
+
+    def action_toggle_theme(self) -> None:
+        try:
+            self.tui.execute_key_action("k", {})
+        except Exception:
+            self.tui.theme_mode = "light" if self.theme_name == "dark" else "dark"
+        self.render_all()
+
+    def action_back(self) -> None:
+        if self.grabbed is not None:
+            self.grabbed = None
+            self.render_all()
+            return
+        self.action_close()
+
+    def action_close(self) -> None:
+        self.app.pop_screen()
+
+    # ------------------------------------------------------------------ mouse
+    def action_click_block(self, ci: int, bi: int) -> None:
+        if self._mouse_dragging:
+            return
+        if self.grabbed is not None:
+            return
+        if (ci, bi) == self.sel:
+            self.action_open()
+            return
+        self.sel = (ci, bi)
+        b = self.selected_block()
+        self.sel_node_id = b.node_id if b else None
+        self.render_all()
+
+    def action_click_well(self, agent_id: str) -> None:
+        wl = next((w for w in self.wells if w.agent_id == agent_id), None)
+        if wl is None:
+            return
+        self.target_key = wl.key
+        self.tui.selected_agent_id = agent_id
+        if self.grabbed is not None:
+            self._drop(self.grabbed, wl)
+        else:
+            self.render_all()
+
+    def on_mouse_down(self, event: Any) -> None:
+        meta = getattr(event.style, "meta", {}) or {}
+        ref = meta.get("block")
+        self._mouse_block = tuple(int(x) for x in ref.split(":")) if isinstance(ref, str) else None
+        self._mouse_dragging = False
+
+    def on_mouse_move(self, event: Any) -> None:
+        if self._mouse_block is not None and not self._mouse_dragging and event.button:
+            ci, bi = self._mouse_block
+            self.sel = (ci, bi)
+            b = self.selected_block()
+            if b is not None:
+                self.sel_node_id = b.node_id
+                self.grabbed = b
+                self._mouse_dragging = True
+                self.render_all()
+        elif self._mouse_dragging:
+            meta = getattr(event.style, "meta", {}) or {}
+            agent = meta.get("well")
+            wl = next((w for w in self.wells if w.agent_id == agent), None)
+            if wl is not None and wl.key != self.target_key:
+                self.target_key = wl.key
+                self.render_all()
+
+    def on_mouse_up(self, event: Any) -> None:
+        was_dragging = self._mouse_dragging
+        self._mouse_block = None
+        self._mouse_dragging = False
+        if not was_dragging:
+            return
+        meta = getattr(event.style, "meta", {}) or {}
+        agent = meta.get("well")
+        wl = next((w for w in self.wells if w.agent_id == agent), None)
+        if wl is not None and self.grabbed is not None:
+            self._drop(self.grabbed, wl)
+        else:
+            self.grabbed = None
+            self.render_all()
+
+
+class BlockDetailScreen(ModalScreen[Optional[str]]):
+    """`⏎` on a block: full context, trajectories (revisions grouped by the agent that wrote them), relations."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("enter", "close", "Close", show=False),
+        Binding("i", "inject", "Inject", show=False),
+        Binding("space", "grab", "Grab", show=False),
+        Binding("p", "pin", "Pin", show=False),
+    ]
+
+    DEFAULT_CSS = f"""
+    BlockDetailScreen {{
+        align: center middle;
+        background: {DARK_BG} 60%;
+    }}
+    BlockDetailScreen.theme-light {{
+        background: {LIGHT_BG} 60%;
+    }}
+    #block-detail {{
+        width: 90%;
+        height: 85%;
+        background: {DARK_BG};
+        color: {DARK_INK};
+        border: round {DARK_INK};
+        border-title-color: {DARK_INK};
+        border-subtitle-color: {DARK_INK_45};
+        padding: 1 2;
+        scrollbar-size-vertical: 1;
+    }}
+    BlockDetailScreen.theme-light #block-detail {{
+        background: {LIGHT_BG};
+        color: {LIGHT_INK};
+        border: round {LIGHT_INK};
+        border-title-color: {LIGHT_INK};
+        border-subtitle-color: {LIGHT_INK_45};
+    }}
+    """
+
+    def __init__(self, tui: Any, node_id: str, target_well: Optional[Any] = None) -> None:
+        super().__init__()
+        self.tui = tui
+        self.node_id = node_id
+        self.target_well = target_well
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="block-detail"):
+            yield Static(id="block-detail-body")
+
+    def on_mount(self) -> None:
+        mode = getattr(self.tui, "theme_mode", "dark")
+        self.set_class(mode == "light", "theme-light")
+        pane = self.query_one("#block-detail")
+        pane.border_subtitle = "esc close · i inject · space grab · p pin"
+        self.query_one("#block-detail-body").auto_links = False
+        self.render_detail()
+
+    def render_detail(self) -> None:
+        import time as _time
+
+        from context_palace.blocks import GLYPH, KIND_COLORS, build_blocks, fmt_age, fmt_tokens
+
+        mode = getattr(self.tui, "theme_mode", "dark")
+        th = get_theme(mode)
+        lake = self.tui.lake
+        node = lake.get_concept(self.node_id, include_tombstoned=True)
+        pane = self.query_one("#block-detail")
+        if node is None:
+            self.query_one("#block-detail-body", Static).update(Text("Block no longer exists.", style=th.s_45))
+            return
+        events = lake.list_conflict_events(node.node_id) if hasattr(lake, "list_conflict_events") else []
+        now = _time.time()
+        contested = {node.node_id} if any(now - float(e.resolved_at or 0) < BLOCK_CONTESTED_SECONDS for e in events) else set()
+        b = build_blocks([node], contested, now=now)[0]
+        hb, hf, _, _, gc = KIND_COLORS[mode][b.kind]
+        pane.border_title = f"BLOCK · {b.name}"
+        history = lake.get_belief_history(node.node_id) if hasattr(lake, "get_belief_history") else []
+        active = next((r for r in reversed(history) if r.valid_to is None), history[-1] if history else None)
+        c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
+        shape, cat_label = get_category_shape(node.category)
+
+        parts: List[Any] = []
+        head = Text()
+        head.append(f"{GLYPH[b.kind]} {b.kind.upper()}", style=Style(color=gc, bold=True))
+        head.append(f"  ·  {node.node_id}  ·  {shape} {cat_label.lower()}", style=th.s_45)
+        if node.pinned:
+            head.append("  ·  ● pinned", style=th.s_strong)
+        parts.append(head)
+        parts.append(Text(""))
+        brick = Text()
+        sub_line = f"   ~{fmt_tokens(b.tokens)} tok full  ·  {c_info['short_topic']}"
+        width = max(len(b.name) + 6, len(sub_line) + 2, 36)
+        brick.append(f" {GLYPH[b.kind]} {b.name}".ljust(width), style=Style(color=hf, bgcolor=hb, bold=True))
+        parts.append(brick)
+        parts.append(Text(sub_line.ljust(width),
+                          style=Style(color=hf, bgcolor=hb)))
+        parts.append(Text(""))
+        parts.append(Text(node.active_value or "(no value)", style=th.s_strong))
+        if node.summary and node.summary != node.active_value:
+            parts.append(Text(node.summary, style=th.s_60))
+        parts.append(Text(""))
+
+        stats = Table.grid(padding=(0, 2))
+        stats.add_column(style=th.s_45)
+        stats.add_column(style=th.s_ink)
+        stats.add_row("confidence", f"{node.confidence:.2f}")
+        stats.add_row("provenance", active.provenance_type if active else "—")
+        stats.add_row("source agent", node.source_agent_id)
+        stats.add_row("updated", f"{fmt_age(now - (node.updated_at or node.created_at))} ago")
+        stats.add_row("revisions", str(len(history)))
+        stats.add_row("conflicts", f"{len(events)} resolved" if events else "none")
+        parts.append(stats)
+        parts.append(Text(""))
+
+        # Trajectories: revisions grouped by the agent that produced them, on one shared time axis.
+        parts.append(Text("TRAJECTORIES", style=th.s_strong))
+        lanes: Dict[str, List[Any]] = {}
+        for r in history:
+            lanes.setdefault(r.source_agent_id or "system", []).append(r)
+        if not lanes:
+            parts.append(Text("  (no belief revisions recorded)", style=th.s_45))
+        else:
+            t0 = min(r.valid_from for r in history)
+            t1 = max(r.valid_from for r in history)
+            span = max(1.0, t1 - t0)
+            track_w = 56
+            losing = {e.losing_revision_id for e in events}
+            for agent, revs in lanes.items():
+                row = Text()
+                row.append(f"  {agent[:22]:<23}", style=th.s_strong)
+                cells = ["─"] * track_w
+                for r in revs:
+                    pos = min(track_w - 1, int((r.valid_from - t0) / span * (track_w - 1)))
+                    cells[pos] = "✕" if r.revision_id in losing else ("◆" if r.valid_to is None else "●")
+                for ch in cells:
+                    if ch == "─":
+                        row.append(ch, style=th.s_28)
+                    elif ch == "✕":
+                        row.append(ch, style=Style(color=KIND_COLORS[mode]["conflict"][4], bold=True))
+                    else:
+                        row.append(ch, style=Style(color=gc, bold=True))
+                turns = sorted({r.turn_id for r in revs if r.turn_id})
+                turn_txt = f"turns {turns[0]}–{turns[-1]}" if len(turns) > 1 else (f"turn {turns[0]}" if turns else "")
+                provs = sorted({r.provenance_type for r in revs})
+                row.append(f"  {len(revs)} rev  {turn_txt}  {', '.join(provs)}", style=th.s_45)
+                parts.append(row)
+            parts.append(Text("  ◆ active belief   ● superseded revision   ✕ lost a consensus vote", style=th.s_45))
+        parts.append(Text(""))
+
+        # Relations (1-hop)
+        parts.append(Text("RELATIONS", style=th.s_strong))
+        edges = lake.list_edges(node.node_id) if hasattr(lake, "list_edges") else []
+        if not edges:
+            parts.append(Text("  (none)", style=th.s_45))
+        for i, e in enumerate(edges):
+            other_id = e.target_id if e.source_id == node.node_id else e.source_id
+            other = lake.get_concept(other_id, include_tombstoned=True)
+            other_b = build_blocks([other], now=now)[0] if other else None
+            row = Text()
+            row.append("  └─ " if i == len(edges) - 1 else "  ├─ ", style=th.s_45)
+            arrow = "→" if e.source_id == node.node_id else "←"
+            row.append(f"{e.relation_type} {arrow} ".ljust(18), style=th.s_45)
+            if other_b:
+                row.append(GLYPH[other_b.kind] + " ", style=Style(color=KIND_COLORS[mode][other_b.kind][4], bold=True))
+                row.append(other_b.name, style=th.s_ink)
+            else:
+                row.append(other_id, style=th.s_45)
+            parts.append(row)
+        parts.append(Text(""))
+        tw = self.target_well
+        act = Text()
+        act.append(" i ", style=Style(color=th.bg, bgcolor=th.ink, bold=True))
+        if tw is not None:
+            after = (tw.used + b.tokens) / tw.max_tokens * 100 if tw.max_tokens else 0
+            act.append(f" Inject → [{tw.key}] {tw.agent_id}  +{fmt_tokens(b.tokens)} tok  ({tw.pct * 100:.2f}% → {after:.2f}%)",
+                       style=th.s_strong)
+        else:
+            act.append(" Inject (no live window)", style=th.s_45)
+        act.append("     [space] grab   [p] " + ("unpin" if node.pinned else "pin") + "   [esc] back", style=th.s_45)
+        parts.append(act)
+        self.last_renderable = Group(*parts)
+        self.query_one("#block-detail-body", Static).update(self.last_renderable)
+
+    def action_inject(self) -> None:
+        self.dismiss("inject")
+
+    def action_grab(self) -> None:
+        self.dismiss("grab")
+
+    def action_pin(self) -> None:
+        node = self.tui.lake.get_concept(self.node_id, include_tombstoned=True)
+        if node is not None and hasattr(self.tui.lake, "pin_concept"):
+            self.tui.lake.pin_concept(node.canonical_name, not node.pinned)
+        self.render_detail()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 def build_inventory_report(tui: Any) -> Tuple[str, str]:
     """Full untruncated inventory via inventory.LakeInventoryExporter (same as `context-palace list-all`)."""
     import contextlib
@@ -1645,6 +2378,7 @@ class ContextPalaceApp(App[None]):
         Binding("t", "time_travel", "Time-Travel"),
         Binding("o", "cycle_sort_order", "Order"),
         Binding("w", "open_drag_drop_studio", "Drag & Drop"),
+        Binding("b", "open_blocks", "Blocks"),
         Binding("slash", "focus_nl_agent", "NL Agent", show=False),
         Binding("escape", "blur_nl_agent", "Blur", show=False),
         Binding("k", "toggle_theme", "Theme"),
@@ -1779,7 +2513,10 @@ class ContextPalaceApp(App[None]):
             "statusbar": build_status_bar(data, width=self.size.width),
         }
         for widget_id, renderable in self.pane_renderables.items():
-            self.query_one(f"#{widget_id}", Static).update(renderable)
+            try:
+                self.query_one(f"#{widget_id}", Static).update(renderable)
+            except NoMatches:  # the Blocks screen (or a modal) is on top; it renders itself
+                return
 
     # ---------------------------------------------------------------- actions
     def _run(self, key: str, payload: Dict[str, Any], summarize: Callable[[Dict[str, Any]], List[str]]) -> None:
@@ -1833,6 +2570,7 @@ class ContextPalaceApp(App[None]):
             "t": self.action_time_travel,
             "o": self.action_cycle_sort_order,
             "w": self.action_open_drag_drop_studio,
+            "b": self.action_open_blocks,
             "k": self.action_toggle_theme,
             "q": self.action_quit,
         }
@@ -1852,6 +2590,10 @@ class ContextPalaceApp(App[None]):
             ),
             lambda _: self.refresh_panes(),
         )
+
+    def action_open_blocks(self) -> None:
+        """Open the `[b] Blocks` view: the lake as a wall of token-sized blocks, live windows as drop wells."""
+        self.push_screen(BlocksScreen(self.tui, refresh_seconds=self.refresh_seconds), lambda _: self.refresh_panes())
 
     def action_start_drag_concept(self, node_id_or_name: str) -> None:
         """Pick up a concept card from the Centralized SQLite Lake to drop onto an open Agent Window."""

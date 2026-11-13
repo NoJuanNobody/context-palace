@@ -153,6 +153,7 @@ HOTKEYS: Tuple[Tuple[str, str], ...] = (
     ("p", "Pin & Inject"),
     ("m", "Models"),
     ("t", "Time-Travel"),
+    ("b", "Blocks"),
     ("k", "Theme"),
     ("q", "Quit"),
 )
@@ -370,8 +371,8 @@ def build_status_bar(data: DashboardData, width: Optional[int] = None) -> Table:
     )
     left.append("  │  ", style=th.s_28)
     db_label = _short_path(data.db_path)
-    if len(db_label) > 34:
-        db_label = "…" + db_label[-33:]
+    if len(db_label) > 22:  # keep room for every hotkey at 200 columns
+        db_label = "…" + db_label[-21:]
     left.append(db_label, style=_click(th.s_60, "list_all"))
 
     keys = Text()
