@@ -459,16 +459,17 @@ def render_wells(
             g.put(wx + inner_w + 1, yy, v_line, bst)
             g.put(wx + 1, yy, " " * inner_w, _st(ink, bg, meta=meta))
         g.put(wx, top_y + well_h - 1, corners[2] + h_line * inner_w + corners[3], bst)
-        # fill: real utilisation; injected blocks are the newest rows on top, the rest is session context
-        rows_filled = min(inner_h, round(inner_h * wl.pct))
+        # fill: real utilisation. Injected blocks load from the floor up (first injected at the bottom,
+        # newest on top of them); the rest of the used context sits above as "session context".
         floor_y = top_y + well_h - 2
         inj = [blocks_by_name[n] for n in wl.injected if n in blocks_by_name]
+        rows_filled = min(inner_h, max(round(inner_h * wl.pct), len(inj)))
         n_inj = min(len(inj), rows_filled)
+        stack = list(reversed(inj[:n_inj]))  # wl.injected is newest-first
         for r in range(rows_filled):
             yy = floor_y - r
-            from_top = rows_filled - 1 - r
-            if from_top < n_inj:
-                b = inj[from_top]
+            if r < n_inj:
+                b = stack[r]
                 hb, hf, *_ = KIND_COLORS[mode][b.kind]
                 bm = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
                 g.fill(wx + 1, yy, inner_w, 1, _st(hf, hb, meta=bm))
@@ -479,7 +480,7 @@ def render_wells(
                 g.fill(wx + 1, yy, inner_w, 1, _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         ctx_rows = rows_filled - n_inj
         if ctx_rows >= 3:
-            g.put(wx + 2, floor_y - (ctx_rows // 2), "session context"[: inner_w - 2],
+            g.put(wx + 2, floor_y - n_inj - (ctx_rows // 2), "session context"[: inner_w - 2],
                   _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         # 80% compaction line
         ly = max(top_y + 1, min(floor_y, floor_y - int(inner_h * COMPACT_AT)))
@@ -492,12 +493,12 @@ def render_wells(
         g.put(wx + inner_w - 3, ly - 1 if ly - 1 > top_y else ly, "80%", _st(lc, bg, True, meta))
         # ghost landing preview while carrying a block
         if is_t and ghost is not None:
-            gy = floor_y - rows_filled
+            gy = floor_y - n_inj  # lands on top of the injected stack, at the bottom of the window
             if gy > top_y:
                 gc = KIND_COLORS[mode][ghost.kind][4]
                 g.fill(wx + 1, gy, inner_w, 1, _st(gc, bg, meta=meta), "░")
                 g.put(wx + 2, gy, f" lands here +{fmt_tokens(ghost.tokens)} "[: inner_w - 1], _st(bg, gc, True, meta))
-                for yy in range(top_y + 1, gy):
+                for yy in range(top_y + 1, min(gy, floor_y - rows_filled + 1)):
                     g.put(wx + 1, yy, "┊", _st(gc, bg, meta=meta))
                     g.put(wx + inner_w, yy, "┊", _st(gc, bg, meta=meta))
         fy = top_y + well_h

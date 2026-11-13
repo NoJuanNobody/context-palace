@@ -293,3 +293,20 @@ def test_pin_and_filter_keys(demo: dict) -> None:
 def test_status_bar_advertises_blocks_hotkey(demo: dict) -> None:
     out = demo["tui"].render_dashboard(width=200)
     assert "[b] Blocks" in out
+
+
+def test_injected_blocks_load_from_the_bottom_of_the_window() -> None:
+    now = time.time()
+    blocks = build_blocks([_node("first_in", updated=now), _node("second_in", updated=now)], now=now)
+    by = {b.name: b for b in blocks}
+    # injected_concepts is newest-first: second_in was dropped after first_in
+    sess = SimpleNamespace(agent_id="w", model_id="m", used_tokens=90_000, max_context_tokens=100_000,
+                           metadata={"injected_concepts": ["second_in", "first_in"]})
+    lines = render_wells(build_wells([sess]), by, 40, 30, LIGHT["mode"], LIGHT["bg"], LIGHT["ink"],
+                         LIGHT["ink45"], LIGHT["ink16"], target_key="1", ghost=blocks[0]).plain.splitlines()
+    row = {name: next(i for i, ln in enumerate(lines) if name in ln) for name in ("first_in", "second_in", "lands here")}
+    floor = max(i for i, ln in enumerate(lines) if "╝" in ln or "┛" in ln or "╯" in ln) - 1
+    assert row["first_in"] == floor, "first injected block sits on the floor"
+    assert row["second_in"] == floor - 1, "later blocks stack on top of it"
+    assert row["lands here"] == floor - 2, "the next drop lands right above the stack"
+    assert "session context" in "\n".join(lines[:floor - 2]), "session context fills above the injected stack"
