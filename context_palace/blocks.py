@@ -60,6 +60,8 @@ WARN = {"light": "#b0413e", "dark": "#e07470"}
 HOT_SECONDS = 24 * 3600          # blocks touched in the last day stay "hot" (full colour)
 COMPACT_AT = 0.80                # matches AgentSession.needs_compaction
 MIN_W, MAX_W = 12, 46            # brick width clamp (cells)
+WELL_MIN_W = 18                  # narrowest well column before dropping to fewer full wells
+MIN_WELL_H = 5
 LABEL_W = 34                     # names up to 30 chars are never truncated
 
 
@@ -422,11 +424,22 @@ def render_wells(
     if not wells:
         g.put(1, 1, "(no live agent windows — launch `agy` or `claude`, then [m] refresh)", _st(ink45, bg))
         return g.to_text()
-    shown = list(wells[:max_wells])
-    rest = list(wells[max_wells:])
-    extra_rows = (len(rest) + 1) if rest else 0
+    # Narrow panes show fewer full wells (>= WELL_MIN_W cells each); the rest become compact rows.
+    n_full = max(1, min(max_wells, width // WELL_MIN_W))
+    shown = list(wells[:n_full])
+    rest = list(wells[n_full:])
+    # Keep the full wells + footer on screen first; compact rows only get what is left over.
+    avail = height - (3 + MIN_WELL_H + 3) - 1   # rows left for compact rows after the separator
+    hidden = 0
+    if len(rest) > avail:
+        keep = max(0, avail - 1)
+        hidden = len(wells) - len(shown) - keep
+        rest = rest[:keep]
+        if avail <= 0:
+            rest, hidden = [], 0
+    extra_rows = (len(rest) + 1 + (1 if hidden else 0)) if (rest or hidden) else 0
     ww = max(14, min(26, width // max(1, len(shown))))
-    well_h = max(6, height - 7 - extra_rows)   # header 2 rows + footer 3 rows + spacing
+    well_h = max(MIN_WELL_H, height - 7 - extra_rows)   # header 2 rows + footer 3 rows + spacing
     for wi, wl in enumerate(shown):
         wx = wi * ww
         is_t = target_key == wl.key
@@ -469,9 +482,11 @@ def render_wells(
             g.put(wx + 2, floor_y - (ctx_rows // 2), "session context"[: inner_w - 2],
                   _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         # 80% compaction line
-        ly = floor_y - int(inner_h * COMPACT_AT)
+        ly = max(top_y + 1, min(floor_y, floor_y - int(inner_h * COMPACT_AT)))
         lc = warn if wl.hot else ink45
-        for xx in range(wx + 1, wx + 1 + inner_w):
+        for xx in range(max(0, wx + 1), min(g.w, wx + 1 + inner_w)):
+            if not 0 <= ly < g.h:
+                break
             cur = g.st[ly][xx]
             g.put(xx, ly, "┄", Style(color=lc, bgcolor=cur.bgcolor, meta=cur.meta))
         g.put(wx + inner_w - 3, ly - 1 if ly - 1 > top_y else ly, "80%", _st(lc, bg, True, meta))
@@ -497,22 +512,32 @@ def render_wells(
             g.put(wx, fy + 2, " COMPACT NOW ", _st(bg, ink, True))
         else:
             g.put(wx, fy + 2, "( HEALTHY )", _st(ink45, bg))
-    if rest:
-        oy = height - len(rest)
+    if rest or hidden:
+        n_rows = len(rest) + (1 if hidden else 0)
+        oy = height - n_rows
         g.put(0, oy - 1, "─" * width, _st(ink16, bg))
+        wide = width >= 66
         for i, wl in enumerate(rest):
             yy = oy + i
             meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
             is_t = target_key == wl.key
             g.put(0, yy, f"[{wl.key}]", _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta))
-            g.put(4, yy, f"{wl.agent_id[:20]:<21}{wl.model_id[:16]:<17}", _st(ink, bg, meta=meta))
-            bar_w = max(4, min(18, width - 56))
+            if wide:
+                g.put(4, yy, f"{wl.agent_id[:20]:<21}{wl.model_id[:16]:<17}", _st(ink, bg, meta=meta))
+                bar_x, bar_w = 42, max(4, min(18, width - 61))
+            else:  # no model column: name + bar + pct, all inside `width`
+                bar_w = 6
+                name_w = max(4, width - 4 - 1 - bar_w - 1 - 4)
+                g.put(4, yy, wl.agent_id[:name_w], _st(ink, bg, meta=meta))
+                bar_x = 4 + name_w + 1
             filled = round(bar_w * min(1.0, wl.pct))
-            g.put(42, yy, "━" * filled, _st(warn if wl.hot else ink, bg, meta=meta))
-            g.put(42 + filled, yy, "━" * (bar_w - filled), _st(ink16, bg, meta=meta))
-            g.put(43 + bar_w, yy, f"{wl.pct * 100:.0f}%", _st(warn if wl.hot else ink, bg, True, meta))
-            if wl.hot:
-                g.put(48 + bar_w, yy, " COMPACT NOW ", _st(bg, ink, True, meta))
+            g.put(bar_x, yy, "━" * filled, _st(warn if wl.hot else ink, bg, meta=meta))
+            g.put(bar_x + filled, yy, "━" * (bar_w - filled), _st(ink16, bg, meta=meta))
+            g.put(bar_x + bar_w + 1, yy, f"{wl.pct * 100:.0f}%", _st(warn if wl.hot else ink, bg, True, meta))
+            if wl.hot and wide:
+                g.put(bar_x + bar_w + 6, yy, " COMPACT NOW ", _st(bg, ink, True, meta))
+        if hidden:
+            g.put(0, height - 1, f"+{hidden} more windows (keys 1-9 still target them)", _st(ink45, bg))
     return g.to_text()
 
 
