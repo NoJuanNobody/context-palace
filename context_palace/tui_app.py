@@ -1608,6 +1608,12 @@ class BlocksScreen(Screen[None]):
         Binding("z", "compact", "Compact", show=False),
         Binding("Z", "undo_compact", "Undo compact", show=False),
         Binding("f", "filter", "Filter", show=False),
+        Binding("n", "cycle_suggested", "Next", show=False),
+        Binding("m", "models", "Models", show=False),
+        Binding("t", "time_travel", "Time-Travel", show=False),
+        Binding("u", "update_selected", "Update", show=False),
+        Binding("g", "open_graph", "Graph", show=False),
+        Binding("l", "open_list_all", "List All", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
         *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
     ]
@@ -1617,6 +1623,8 @@ class BlocksScreen(Screen[None]):
         self.tui = tui
         self.refresh_seconds = refresh_seconds
         self.blocks: List[Any] = []
+        self._all_blocks: List[Any] = []
+        self._block_meta: Dict[str, Dict[str, Any]] = {}
         self.courses: List[List[Any]] = []
         self.wells: List[Any] = []
         self.sel: Tuple[int, int] = (0, 0)
@@ -1624,6 +1632,7 @@ class BlocksScreen(Screen[None]):
         self.grabbed: Optional[Any] = None
         self.target_key: Optional[str] = None
         self.kind_filter: Optional[str] = None
+        self.suggest_offset: int = 0
         self._mouse_block: Optional[Tuple[int, int]] = None
         self._mouse_dragging = False
 
@@ -1642,10 +1651,14 @@ class BlocksScreen(Screen[None]):
     def on_mount(self) -> None:
         self._sync_theme()
         self.query_one("#blocks-lake-pane").border_title = "UNIVERSAL CONTEXT · blocks"
-        self.query_one("#blocks-win-pane").border_title = "CONTEXT WINDOWS · drop targets"
-        self.query_one("#blocks-inspector").border_title = "SELECTED"
+        win_pane = self.query_one("#blocks-win-pane")
+        win_pane.border_title = "CONTEXT WINDOWS · drop targets"
+        win_pane.border_subtitle = "[m] refresh models"
+        insp = self.query_one("#blocks-inspector")
+        insp.border_title = "SELECTED"
+        insp.border_subtitle = "⏎ open · space grab · s summary · p pin"
         # Bricks carry @click actions; keep Textual from restyling them as underlined links.
-        for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-footer"):
+        for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-inspector", "#blocks-footer"):
             self.query_one(wid).auto_links = False
         self.reload()
         self.call_after_refresh(self.render_all)
@@ -1683,12 +1696,51 @@ class BlocksScreen(Screen[None]):
                     contested.add(ev.node_id)
         self.blocks = build_blocks(nodes, contested, now=now, kind_filter=self.kind_filter)
         self._all_blocks = build_blocks(nodes, contested, now=now) if self.kind_filter else self.blocks
+        self._block_meta = self._collect_block_meta(lake)
         self.wells = build_wells(self.tui._fetch_agent_sessions())
         keys = {w.key for w in self.wells}
         if self.target_key not in keys:
             preferred = getattr(self.tui, "selected_agent_id", None)
             match = next((w.key for w in self.wells if w.agent_id == preferred), None)
             self.target_key = match or (self.wells[0].key if self.wells else None)
+
+    def _collect_block_meta(self, lake: Any) -> Dict[str, Dict[str, Any]]:
+        meta: Dict[str, Dict[str, Any]] = {}
+        conn = getattr(lake, "_conn", None)
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT node_id,
+                           COUNT(*) AS rev_cnt,
+                           COUNT(DISTINCT source_agent_id) AS agent_cnt,
+                           COUNT(DISTINCT turn_id) AS turn_cnt,
+                           MAX(valid_from) AS latest_ts
+                    FROM belief_revisions
+                    GROUP BY node_id
+                    """
+                ).fetchall()
+                prov_rows = conn.execute(
+                    """
+                    SELECT node_id, provenance_type
+                    FROM belief_revisions
+                    WHERE valid_to IS NULL
+                    ORDER BY valid_from ASC, rowid ASC
+                    """
+                ).fetchall()
+                active_prov = {r["node_id"]: r["provenance_type"] for r in prov_rows}
+                for r in rows:
+                    nid = r["node_id"]
+                    meta[nid] = {
+                        "rev_count": int(r["rev_cnt"] or 1),
+                        "agent_count": int(r["agent_cnt"] or 1),
+                        "turn_count": int(r["turn_cnt"] or 1),
+                        "valid_from": float(r["latest_ts"] or 0.0),
+                        "provenance": active_prov.get(nid, "agent_turn"),
+                    }
+            except Exception:
+                pass
+        return meta
 
     def _pane_width(self, selector: str) -> int:
         try:
@@ -1735,7 +1787,13 @@ class BlocksScreen(Screen[None]):
 
     # ------------------------------------------------------------------ render
     def render_all(self) -> None:
-        from context_palace.blocks import render_lake, render_wells
+        from context_palace.blocks import (
+            fmt_tokens,
+            render_lake,
+            render_next_strip,
+            render_wells,
+            suggest_blocks_for_well,
+        )
 
         if not self.is_mounted:
             return
@@ -1752,74 +1810,115 @@ class BlocksScreen(Screen[None]):
         )
         n_all = len(getattr(self, "_all_blocks", self.blocks))
         tok_all = sum(b.tokens for b in getattr(self, "_all_blocks", self.blocks))
-        from context_palace.blocks import fmt_tokens
-
         self.query_one("#blocks-lake-pane").border_subtitle = (
-            f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · newest on top"
+            f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · newest on top · ↓ consensus bedrock"
         )
         ww, wh = self._win_size()
-        by_name = {b.name: b for b in getattr(self, "_all_blocks", self.blocks)}
-        self.query_one("#blocks-windows", Static).update(
-            render_wells(self.wells, by_name, ww, wh, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
-                         target_key=self.target_key, ghost=self.grabbed)
-        )
+        all_blocks = getattr(self, "_all_blocks", self.blocks)
+        by_name = {b.name: b for b in all_blocks}
+        if wh >= 22 and all_blocks:
+            wells_txt = render_wells(
+                self.wells, by_name, ww, max(12, wh - 3),
+                self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                target_key=self.target_key, ghost=self.grabbed,
+            )
+            suggested = suggest_blocks_for_well(all_blocks, self.target_well(), cycle_offset=self.suggest_offset, limit=3)
+            next_txt = render_next_strip(
+                suggested, self.target_well(), ww, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+            )
+            win_renderable = Text.assemble(wells_txt, "\n", next_txt)
+        else:
+            win_renderable = render_wells(
+                self.wells, by_name, ww, wh,
+                self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                target_key=self.target_key, ghost=self.grabbed,
+            )
+        self.query_one("#blocks-windows", Static).update(win_renderable)
+        insp = self.query_one("#blocks-inspector")
+        if self.grabbed is not None:
+            insp.border_title = "DROP PREVIEW"
+            insp.border_subtitle = "esc cancel · ⏎ drop full · s drop summary"
+        else:
+            insp.border_title = "SELECTED"
+            insp.border_subtitle = "⏎ open · space grab · s summary · p pin"
         self.query_one("#blocks-header", Static).update(self._header(th))
-        self.query_one("#blocks-inspector", Static).update(self._inspector(th))
+        insp.update(self._inspector(th))
         self.query_one("#blocks-footer", Static).update(self._footer(th))
 
     def _header(self, th: Any) -> Any:
+        import time as _time
         from context_palace.blocks import GLYPH, KIND_COLORS, KINDS
 
         top = Table.grid(expand=True)
         top.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
         top.add_column(justify="right", no_wrap=True)
+        avail = self._pane_width("#blocks-header")
+        clock = _time.strftime("%H:%M")
+
         left = Text(no_wrap=True, overflow="ellipsis")
-        left.append("Context Palace", style=th.s_strong)
-        left.append("  /  Blocks", style=th.s_45)
+        left.append(f"{clock} ", style=th.s_45)
+        left.append("Context Palace", style=_modal_click(th.s_strong, "close"))
+        left.append(" / Blocks", style=th.s_45)
         if self.grabbed is not None:
             hb = KIND_COLORS[self.theme_name][self.grabbed.kind][0]
             wl = self.target_well()
-            left.append("   ")
+            left.append("  ")
             left.append(" GRAB ", style=Style(color=th.bg, bgcolor=hb, bold=True))
             left.append(f" {self.grabbed.name} → ", style=th.s_strong)
             if wl:
-                wlbl = f"[{wl.key}] {wl.label or wl.agent_id}" + (f" @{wl.location}" if wl.location else "")
+                wlbl = f"[{wl.key}] {wl.label or wl.agent_id}"
                 left.append(wlbl, style=th.s_strong)
             else:
                 left.append("(no window)", style=th.s_strong)
-        tabs = Text()
+
+        tabs = Text(no_wrap=True)
         tabs.append(" Palace ", style=_modal_click(th.s_45, "close"))
-        tabs.append("  ")
+        tabs.append(" ")
         tabs.append(" Blocks ", style=Style(color=th.bg, bgcolor=th.ink, bold=True))
-        tabs.append("   LIVE · context-palace tui", style=th.s_ink)
+        tabs.append(" ")
+        tabs.append(" Graph ", style=_modal_click(th.s_45, "open_graph"))
+        tabs.append(" ")
+        tabs.append(" List All ", style=_modal_click(th.s_45, "open_list_all"))
+        if not avail or avail >= 118:
+            mode_lbl = "TIME-TRAVEL" if getattr(self.tui, "as_of", None) is not None else "LIVE"
+            tabs.append(f"  {mode_lbl} · context-palace tui", style=_modal_click(th.s_ink, "time_travel"))
+        elif avail >= 96:
+            mode_lbl = "TIME-TRAVEL" if getattr(self.tui, "as_of", None) is not None else "LIVE"
+            tabs.append(f"  {mode_lbl}", style=_modal_click(th.s_ink, "time_travel"))
         top.add_row(left, tabs)
+
         legend = Text()
+        all_blocks = getattr(self, "_all_blocks", self.blocks)
         for k in KINDS:
             gc = KIND_COLORS[self.theme_name][k][4]
             on = self.kind_filter in (None, k)
-            n = sum(1 for b in getattr(self, "_all_blocks", self.blocks) if b.kind == k)
-            legend.append(GLYPH[k] + " ", style=Style(color=gc if on else th.ink_28, bold=True))
-            legend.append(f"{k} {n}", style=(th.s_strong if self.kind_filter == k else th.s_ink) if on else th.s_28)
+            n = sum(1 for b in all_blocks if b.kind == k)
+            cm = _modal_click(th.s_strong if on else th.s_28, "click_filter", k)
+            legend.append(GLYPH[k] + " ", style=Style(color=gc if on else th.ink_28, bold=True) + Style(meta=cm.meta))
+            legend.append(
+                f"{k} {n}",
+                style=((th.s_strong if self.kind_filter == k else th.s_ink) if on else th.s_28),
+            )
             legend.append("   ")
-        avail = self._pane_width("#blocks-header")
         if self.kind_filter:
-            legend.append(f"· filter: {self.kind_filter} [f]   ", style=th.s_strong)
-        hint = "longer brick = more tokens (≈4 chars/tok, log scale)"
+            legend.append(f"· filter: {self.kind_filter} [f]   ", style=_modal_click(th.s_strong, "filter"))
+        hint = "width = tokens · 1 col ≈ 100 tok"
         if not avail or legend.cell_len + len(hint) <= avail:
             legend.append(hint, style=th.s_45)
         legend.no_wrap, legend.overflow = True, "ellipsis"  # never wrap: the header is exactly 2 rows
         return Group(top, legend)
 
     def _inspector(self, th: Any) -> Any:
-        from context_palace.blocks import GLYPH, KIND_COLORS, drop_preview, fmt_age, fmt_tokens
-
         import time as _time
+        from context_palace.block_detail import fmt_dt
+        from context_palace.blocks import GLYPH, KIND_COLORS, drop_preview, fmt_age, fmt_tokens
 
         b = self.grabbed or self.selected_block()
         if b is None:
             return Text("Nothing selected — the lake is empty or filtered out ([f] to change filter).", style=th.s_45)
         gc = KIND_COLORS[self.theme_name][b.kind][4]
         shape, cat_label = get_category_shape(b.category)
+        meta = self._block_meta.get(b.node_id, {})
         l1 = Text()
         l1.append(f"{GLYPH[b.kind]} {b.kind.upper()}", style=Style(color=gc, bold=True))
         l1.append(f"  {b.name}", style=th.s_strong)
@@ -1827,8 +1926,18 @@ class BlocksScreen(Screen[None]):
         if b.pinned:
             l1.append("   ● pinned", style=th.s_strong)
         l1.no_wrap, l1.overflow = True, "ellipsis"
+
+        prov = meta.get("provenance", "lake")
+        n_agents = meta.get("agent_count", 1)
+        n_turns = meta.get("turn_count", 1)
+        rev_n = meta.get("rev_count", 1)
+        ts_val = meta.get("valid_from") or b.updated_at
+        dt_str = fmt_dt(ts_val) if ts_val else fmt_age(_time.time() - b.updated_at)
         l2 = Text(
-            f"conf {b.confidence:.2f}   footprint ~{fmt_tokens(b.tokens)} tok   updated {fmt_age(_time.time() - b.updated_at)} ago",
+            f"conf {b.confidence:.2f}   provenance {prov}   "
+            f"footprint {fmt_tokens(b.tokens)} full / {fmt_tokens(b.summary_tokens or b.tokens)} summary   "
+            f"{n_agents} {'traj' if n_agents == 1 else 'trajectories'} · {n_turns} turns   "
+            f"valid_from {dt_str}   rev #{rev_n}",
             style=th.s_45, overflow="ellipsis", no_wrap=True,
         )
         wl = self.target_well()
@@ -1853,12 +1962,14 @@ class BlocksScreen(Screen[None]):
         keys = (
             [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("s", "Drop summary"), ("esc", "Cancel")]
             if self.grabbed is not None
-            else [("space", "Grab"), ("↑↓←→", "Move"), ("⏎", "Open"), ("i", "Inject"), ("1-9", "Target"),
-                  ("p", "Pin"), ("z", "Compact"), ("Z", "Undo"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
+            else [
+                ("space", "Grab"), ("⏎", "Open"), ("s", "Summary"), ("i", "Inject"), ("1-9", "Target"),
+                ("p", "Pin"), ("z", "Compact"), ("Z", "Undo"), ("n", "Next"), ("f", "Filter"),
+                ("t", "Time"), ("m", "Models"), ("k", "Theme"), ("b", "Palace"),
+            ]
         )
         avail = self._pane_width("#blocks-footer")
         msg = getattr(self.tui, "status_message", "")
-        # widest first: status message, then double gaps, then drop trailing keys until it fits
         attempts = [("  ", True, 0), ("  ", False, 0)] + [(" ", False, d) for d in range(len(keys))]
         for gap, with_msg, drop in attempts:
             t = Text(no_wrap=True, overflow="ellipsis")
@@ -1964,13 +2075,122 @@ class BlocksScreen(Screen[None]):
         def _done(result: Optional[str]) -> None:
             if result == "inject":
                 self._drop(self.selected_block(), self.target_well())
+            elif result == "inject_summary":
+                self._drop(self.selected_block(), self.target_well(), fidelity="summary")
             elif result == "grab":
                 self.action_grab()
+            elif isinstance(result, str) and result.startswith("grab_node:"):
+                nid = result.split(":", 1)[1]
+                self.sel_node_id = nid
+                self.reload()
+                self._relayout()
+                picked = self.selected_block()
+                if picked is not None:
+                    self.grabbed = picked
+                self.render_all()
             else:
                 self.reload()
                 self.render_all()
 
         self.app.push_screen(BlockDetailScreen(self.tui, b.node_id, self.target_well()), _done)
+
+    def action_cycle_suggested(self) -> None:
+        self.suggest_offset += 1
+        self.render_all()
+
+    def action_click_suggested(self, node_id: str) -> None:
+        self.sel_node_id = node_id
+        self.reload()
+        self._relayout()
+        b = self.selected_block()
+        if b is not None:
+            self.grabbed = b
+        self.render_all()
+
+    def action_click_filter(self, kind: str) -> None:
+        self.kind_filter = None if self.kind_filter == kind else kind
+        self.sel_node_id = None
+        self.sel = (0, 0)
+        self.reload()
+        self.render_all()
+
+    def action_models(self) -> None:
+        try:
+            res = self.tui.execute_key_action("m", {})
+            n_sess = len(res.get("sessions", []))
+            self.notify(f"Refreshed {n_sess} agent context window(s)", timeout=3)
+        except Exception as exc:
+            self.tui.status_message = f"Models refresh: {exc}"
+        self.reload()
+        self.render_all()
+
+    def action_open_graph(self) -> None:
+        self.app.push_screen(
+            CrudHubScreen(self.tui, theme_mode=self.theme_name),
+            lambda _: (self.reload(), self.render_all()),
+        )
+
+    def action_open_list_all(self) -> None:
+        try:
+            self.tui.handle_command("l")
+            title, report = build_inventory_report(self.tui)
+        except Exception as exc:
+            self.tui.status_message = f"List All: {exc}"
+            self.render_all()
+            return
+        self.app.push_screen(InventoryScreen(title, report, theme_mode=self.theme_name))
+
+    def action_time_travel(self) -> None:
+        current = "" if getattr(self.tui, "as_of", None) is None else str(self.tui.as_of)
+
+        def _submit(values: Optional[Dict[str, str]]) -> None:
+            if values is None:
+                return
+            raw = values.get("as_of", "").strip()
+            try:
+                as_of = float(raw) if raw else None
+            except ValueError:
+                self.tui.status_message = f"Error: not a unix timestamp: {raw!r}"
+                self.render_all()
+                return
+            try:
+                self.tui.execute_key_action("t", {"as_of": as_of})
+            except Exception as exc:
+                self.tui.status_message = f"Time-travel: {exc}"
+            self.reload()
+            self.render_all()
+
+        self.app.push_screen(
+            PromptScreen(
+                "[t] Time-travel",
+                [("as_of", "Unix timestamp (blank = LIVE)", current)],
+                hint="ContextLake.snapshot(as_of)",
+                theme_mode=self.theme_name,
+            ),
+            _submit,
+        )
+
+    def action_update_selected(self) -> None:
+        b = self.selected_block()
+        if b is None:
+            return
+
+        def _done(res: Optional[Dict[str, Any]]) -> None:
+            if res and res.get("op") in ("update", "delete", "pin_inject", "create", "nl"):
+                op = res["op"]
+                key_map = {"update": "u", "delete": "d", "pin_inject": "p", "create": "c", "nl": "nl"}
+                pl = res.get("payload") or res
+                try:
+                    self.tui.execute_key_action(key_map[op], pl)
+                except Exception as exc:
+                    self.tui.status_message = f"Edit failed: {exc}"
+            self.reload()
+            self.render_all()
+
+        self.app.push_screen(
+            ConceptCrudScreen(self.tui, node_id_or_name=b.name, is_create=False, theme_mode=self.theme_name),
+            _done,
+        )
 
     def action_pin(self) -> None:
         b = self.selected_block()
@@ -2108,41 +2328,58 @@ class BlocksScreen(Screen[None]):
 
 
 class BlockDetailScreen(ModalScreen[Optional[str]]):
-    """`⏎` on a block: full context, trajectories (revisions grouped by the agent that wrote them), relations."""
+    """`⏎` on a block: v3 2-column 4-tab inspector (`1 Context`, `2 Trajectories`, `3 Revisions`, `4 Relations`)."""
+
+    ALLOW_SELECT = False
 
     BINDINGS = [
         Binding("escape", "close", "Close", show=False),
-        Binding("enter", "close", "Close", show=False),
-        Binding("i", "inject", "Inject", show=False),
-        Binding("space", "grab", "Grab", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("1", "switch_tab(0)", "Context", show=False),
+        Binding("2", "switch_tab(1)", "Trajectories", show=False),
+        Binding("3", "switch_tab(2)", "Revisions", show=False),
+        Binding("4", "switch_tab(3)", "Relations", show=False),
+        Binding("tab", "switch_tab_next", "Next tab", show=False),
+        Binding("up", "nav('up')", show=False),
+        Binding("down", "nav('down')", show=False),
+        Binding("left", "nav('left')", show=False),
+        Binding("right", "nav('right')", show=False),
+        Binding("k", "toggle_theme", "Theme", show=False),
+        Binding("i", "inject_full", "Inject", show=False),
+        Binding("s", "inject_summary", "Inject summary", show=False),
         Binding("p", "pin", "Pin", show=False),
+        Binding("t", "time_travel", "Time-Travel", show=False),
+        Binding("u", "update_concept", "Update", show=False),
+        Binding("w", "cycle_target", "Cycle window", show=False),
+        Binding("a", "add_relation", "Add relation", show=False),
+        Binding("enter", "enter_action", "Open session", show=False),
+        Binding("space", "space_action", "Grab", show=False),
     ]
 
     DEFAULT_CSS = f"""
     BlockDetailScreen {{
         align: center middle;
-        background: {DARK_BG} 60%;
+        background: {DARK_BG} 65%;
     }}
     BlockDetailScreen.theme-light {{
-        background: {LIGHT_BG} 60%;
+        background: {LIGHT_BG} 65%;
     }}
     #block-detail {{
-        width: 90%;
-        height: 85%;
+        width: 92%;
+        height: 88%;
+        max-width: 172;
+        max-height: 48;
         background: {DARK_BG};
         color: {DARK_INK};
-        border: round {DARK_INK};
-        border-title-color: {DARK_INK};
-        border-subtitle-color: {DARK_INK_45};
-        padding: 1 2;
-        scrollbar-size-vertical: 1;
+        padding: 0;
     }}
     BlockDetailScreen.theme-light #block-detail {{
         background: {LIGHT_BG};
         color: {LIGHT_INK};
-        border: round {LIGHT_INK};
-        border-title-color: {LIGHT_INK};
-        border-subtitle-color: {LIGHT_INK_45};
+    }}
+    #block-detail-body {{
+        width: 100%;
+        height: 100%;
     }}
     """
 
@@ -2151,177 +2388,448 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         self.tui = tui
         self.node_id = node_id
         self.target_well = target_well
+        self.active_tab: int = 1  # default = `2 Trajectories`
+        self.sel_lane: int = 0
+        self.sel_event: int = -1
+        self.focus_rev: int = 0
+        self.focus_rel: int = 0
+        self._turn_focused: bool = False
+        self.status_note: str = ""
+        self.model: Optional[Any] = None
+        self.last_renderable: Any = Text("")
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="block-detail"):
+        with Vertical(id="block-detail"):
             yield Static(id="block-detail-body")
 
     def on_mount(self) -> None:
-        mode = getattr(self.tui, "theme_mode", "dark")
-        self.set_class(mode == "light", "theme-light")
-        pane = self.query_one("#block-detail")
-        pane.border_subtitle = "esc close · i inject · space grab · p pin"
+        self._sync_theme()
         self.query_one("#block-detail-body").auto_links = False
         self.render_detail()
+        self.call_after_refresh(self.render_detail)
+
+    def on_resize(self, event: Any) -> None:
+        self.call_after_refresh(self.render_detail)
+
+    @property
+    def theme_name(self) -> str:
+        return getattr(self.tui, "theme_mode", "dark")
+
+    def _sync_theme(self) -> None:
+        self.set_class(self.theme_name == "light", "theme-light")
+
+    def _modal_dims(self) -> Tuple[int, int]:
+        try:
+            body = self.query_one("#block-detail-body")
+            bw, bh = body.content_size.width, body.content_size.height
+            if bw >= 40 and bh >= 16:
+                return bw, bh
+        except Exception:
+            pass
+        sw, sh = getattr(self.size, "width", 0) or 180, getattr(self.size, "height", 0) or 50
+        return max(84, min(172, round(sw * 0.92))), max(24, min(48, round(sh * 0.88)))
+
+    def _load_model(self) -> Optional[Any]:
+        from context_palace.block_detail import build_detail_model
+        from context_palace.blocks import build_wells
+
+        lake = self.tui.lake
+        wells = build_wells(self.tui._fetch_agent_sessions())
+        if self.target_well is not None:
+            matched = next((w for w in wells if w.agent_id == self.target_well.agent_id), None)
+            if matched is not None:
+                self.target_well = matched
+        elif wells:
+            preferred = getattr(self.tui, "selected_agent_id", None)
+            self.target_well = next((w for w in wells if w.agent_id == preferred), wells[0])
+
+        capsule_preview = ""
+        if self.target_well is not None and hasattr(self.tui, "retriever") and self.tui.retriever is not None:
+            try:
+                node = lake.get_concept(self.node_id, include_tombstoned=True)
+                if node is not None:
+                    cap = self.tui.retriever.build_context_capsule(
+                        self.target_well.agent_id,
+                        task_query=node.canonical_name,
+                        as_of=getattr(self.tui, "as_of", None),
+                    )
+                    capsule_preview = (cap.markdown_payload or "")[:400]
+            except Exception:
+                capsule_preview = ""
+
+        as_of = getattr(self.tui, "as_of", None)
+        mode_lbl = "TIME-TRAVEL" if as_of is not None else "LIVE"
+        return build_detail_model(
+            lake=lake,
+            node_id_or_name=self.node_id,
+            wells=wells,
+            target_well=self.target_well,
+            db_path=getattr(lake, "db_path", ""),
+            as_of=as_of,
+            mode_label=mode_lbl,
+            capsule_preview=capsule_preview,
+        )
 
     def render_detail(self) -> None:
-        import time as _time
+        from context_palace.block_detail import render_block_detail
 
-        from context_palace.blocks import GLYPH, KIND_COLORS, build_blocks, fmt_age, fmt_tokens
-
-        mode = getattr(self.tui, "theme_mode", "dark")
-        th = get_theme(mode)
-        lake = self.tui.lake
-        node = lake.get_concept(self.node_id, include_tombstoned=True)
-        pane = self.query_one("#block-detail")
-        if node is None:
-            self.query_one("#block-detail-body", Static).update(Text("Block no longer exists.", style=th.s_45))
+        if not self.is_mounted:
             return
-        events = lake.list_conflict_events(node.node_id) if hasattr(lake, "list_conflict_events") else []
-        now = _time.time()
-        contested = {node.node_id} if any(now - float(e.resolved_at or 0) < BLOCK_CONTESTED_SECONDS for e in events) else set()
-        b = build_blocks([node], contested, now=now)[0]
-        hb, hf, _, _, gc = KIND_COLORS[mode][b.kind]
-        pane.border_title = f"BLOCK · {b.name}"
-        history = lake.get_belief_history(node.node_id) if hasattr(lake, "get_belief_history") else []
-        active = next((r for r in reversed(history) if r.valid_to is None), history[-1] if history else None)
-        c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
-        shape, cat_label = get_category_shape(node.category)
+        self._sync_theme()
+        mode = self.theme_name
+        th = get_theme(mode)
+        self.model = self._load_model()
+        if self.model is None:
+            self.last_renderable = Text("Block no longer exists.", style=th.s_45)
+            self.query_one("#block-detail-body", Static).update(self.last_renderable)
+            return
 
-        parts: List[Any] = []
-        head = Text()
-        head.append(f"{GLYPH[b.kind]} {b.kind.upper()}", style=Style(color=gc, bold=True))
-        head.append(f"  ·  {node.node_id}  ·  {shape} {cat_label.lower()}", style=th.s_45)
-        if node.pinned:
-            head.append("  ·  ● pinned", style=th.s_strong)
-        parts.append(head)
-        parts.append(Text(""))
-        brick = Text()
-        sub_line = f"   ~{fmt_tokens(b.tokens)} tok full  ·  {c_info['short_topic']}"
-        width = max(len(b.name) + 6, len(sub_line) + 2, 36)
-        brick.append(f" {GLYPH[b.kind]} {b.name}".ljust(width), style=Style(color=hf, bgcolor=hb, bold=True))
-        parts.append(brick)
-        parts.append(Text(sub_line.ljust(width),
-                          style=Style(color=hf, bgcolor=hb)))
-        parts.append(Text(""))
-        from context_palace.secrets import parse_secret_block_value
-        secret_meta = parse_secret_block_value(node.active_value or "")
-        if secret_meta is not None:
-            sec_tbl = Table.grid(padding=(0, 2))
-            sec_tbl.add_column(style=th.s_45)
-            sec_tbl.add_column(style=th.s_strong)
-            for label, key in (
-                ("env var", "env_var"),
-                ("service", "service"),
-                ("account", "account"),
-                ("provider", "provider"),
-                ("secret ref", "ref"),
-                ("fingerprint", "fingerprint"),
-            ):
-                if secret_meta.get(key):
-                    sec_tbl.add_row(label, str(secret_meta[key]))
-            parts.append(sec_tbl)
+        if self.model.lanes:
+            self.sel_lane = max(0, min(self.sel_lane, len(self.model.lanes) - 1))
         else:
-            parts.append(Text(node.active_value or "(no value)", style=th.s_strong))
-            if node.summary and node.summary != node.active_value:
-                parts.append(Text(node.summary, style=th.s_60))
-        parts.append(Text(""))
+            self.sel_lane = 0
+            self.sel_event = -1
 
-        stats = Table.grid(padding=(0, 2))
-        stats.add_column(style=th.s_45)
-        stats.add_column(style=th.s_ink)
-        stats.add_row("confidence", f"{node.confidence:.2f}")
-        stats.add_row("provenance", active.provenance_type if active else "—")
-        stats.add_row("source agent", node.source_agent_id)
-        stats.add_row("updated", f"{fmt_age(now - (node.updated_at or node.created_at))} ago")
-        stats.add_row("revisions", str(len(history)))
-        stats.add_row("conflicts", f"{len(events)} resolved" if events else "none")
-        parts.append(stats)
-        parts.append(Text(""))
-
-        # Trajectories: revisions grouped by the agent that produced them, on one shared time axis.
-        parts.append(Text("TRAJECTORIES", style=th.s_strong))
-        lanes: Dict[str, List[Any]] = {}
-        for r in history:
-            lanes.setdefault(r.source_agent_id or "system", []).append(r)
-        if not lanes:
-            parts.append(Text("  (no belief revisions recorded)", style=th.s_45))
-        else:
-            t0 = min(r.valid_from for r in history)
-            t1 = max(r.valid_from for r in history)
-            span = max(1.0, t1 - t0)
-            track_w = 56
-            losing = {e.losing_revision_id for e in events}
-            for agent, revs in lanes.items():
-                row = Text()
-                row.append(f"  {agent[:22]:<23}", style=th.s_strong)
-                cells = ["─"] * track_w
-                for r in revs:
-                    pos = min(track_w - 1, int((r.valid_from - t0) / span * (track_w - 1)))
-                    cells[pos] = "✕" if r.revision_id in losing else ("◆" if r.valid_to is None else "●")
-                for ch in cells:
-                    if ch == "─":
-                        row.append(ch, style=th.s_28)
-                    elif ch == "✕":
-                        row.append(ch, style=Style(color=KIND_COLORS[mode]["conflict"][4], bold=True))
-                    else:
-                        row.append(ch, style=Style(color=gc, bold=True))
-                turns = sorted({r.turn_id for r in revs if r.turn_id})
-                turn_txt = f"turns {turns[0]}–{turns[-1]}" if len(turns) > 1 else (f"turn {turns[0]}" if turns else "")
-                provs = sorted({r.provenance_type for r in revs})
-                row.append(f"  {len(revs)} rev  {turn_txt}  {', '.join(provs)}", style=th.s_45)
-                parts.append(row)
-            parts.append(Text("  ◆ active belief   ● superseded revision   ✕ lost a consensus vote", style=th.s_45))
-        parts.append(Text(""))
-
-        # Relations (1-hop)
-        parts.append(Text("RELATIONS", style=th.s_strong))
-        edges = lake.list_edges(node.node_id) if hasattr(lake, "list_edges") else []
-        if not edges:
-            parts.append(Text("  (none)", style=th.s_45))
-        for i, e in enumerate(edges):
-            other_id = e.target_id if e.source_id == node.node_id else e.source_id
-            other = lake.get_concept(other_id, include_tombstoned=True)
-            other_b = build_blocks([other], now=now)[0] if other else None
-            row = Text()
-            row.append("  └─ " if i == len(edges) - 1 else "  ├─ ", style=th.s_45)
-            arrow = "→" if e.source_id == node.node_id else "←"
-            row.append(f"{e.relation_type} {arrow} ".ljust(18), style=th.s_45)
-            if other_b:
-                row.append(GLYPH[other_b.kind] + " ", style=Style(color=KIND_COLORS[mode][other_b.kind][4], bold=True))
-                row.append(other_b.name, style=th.s_ink)
-            else:
-                row.append(other_id, style=th.s_45)
-            parts.append(row)
-        parts.append(Text(""))
-        tw = self.target_well
-        act = Text()
-        act.append(" i ", style=Style(color=th.bg, bgcolor=th.ink, bold=True))
-        if tw is not None:
-            after = (tw.used + b.tokens) / tw.max_tokens * 100 if tw.max_tokens else 0
-            act.append(f" Inject → [{tw.key}] {tw.agent_id}  +{fmt_tokens(b.tokens)} tok  ({tw.pct * 100:.2f}% → {after:.2f}%)",
-                       style=th.s_strong)
-        else:
-            act.append(" Inject (no live window)", style=th.s_45)
-        act.append("     [space] grab   [p] " + ("unpin" if node.pinned else "pin") + "   [esc] back", style=th.s_45)
-        parts.append(act)
-        self.last_renderable = Group(*parts)
+        w, h = self._modal_dims()
+        self.last_renderable = render_block_detail(
+            self.model,
+            width=w,
+            height=h,
+            mode=mode,
+            bg=th.bg,
+            ink=th.ink,
+            ink45=th.ink_45,
+            ink16=th.ink_16,
+            active_tab=self.active_tab,
+            sel_lane=self.sel_lane,
+            sel_event=self.sel_event,
+            focus_rev=self.focus_rev,
+            focus_rel=self.focus_rel,
+            status_note=self.status_note,
+        )
         self.query_one("#block-detail-body", Static).update(self.last_renderable)
 
-    def action_inject(self) -> None:
+    def _current_lane_and_event(self) -> Tuple[Optional[Any], Optional[Any]]:
+        if self.model is None or not self.model.lanes:
+            return None, None
+        li = max(0, min(self.sel_lane, len(self.model.lanes) - 1))
+        lane = self.model.lanes[li]
+        if not lane.events:
+            return lane, None
+        ei = self.sel_event if 0 <= self.sel_event < len(lane.events) else len(lane.events) - 1
+        return lane, lane.events[ei]
+
+    # ------------------------------------------------------------------ navigation & tabs
+    def action_switch_tab(self, tab_idx: int) -> None:
+        self.active_tab = max(0, min(3, int(tab_idx)))
+        self.status_note = ""
+        self.render_detail()
+
+    def action_switch_tab_next(self) -> None:
+        self.action_switch_tab((self.active_tab + 1) % 4)
+
+    def action_select_lane(self, li: int) -> None:
+        if self.model and self.model.lanes:
+            self.sel_lane = max(0, min(int(li), len(self.model.lanes) - 1))
+            self.sel_event = -1
+            self._turn_focused = False
+            self.status_note = ""
+            self.render_detail()
+
+    def action_next_lane(self) -> None:
+        if self.model and self.model.lanes:
+            self.sel_lane = (self.sel_lane + 1) % len(self.model.lanes)
+            self.sel_event = -1
+            self._turn_focused = False
+            self.render_detail()
+
+    def action_select_event(self, li: int, ei: int) -> None:
+        if self.model and self.model.lanes:
+            self.sel_lane = max(0, min(int(li), len(self.model.lanes) - 1))
+            lane = self.model.lanes[self.sel_lane]
+            if lane.events:
+                self.sel_event = max(0, min(int(ei), len(lane.events) - 1))
+                self._turn_focused = True
+            self.status_note = ""
+            self.render_detail()
+
+    def action_select_revision(self, idx: int) -> None:
+        if self.model and self.model.revisions:
+            self.focus_rev = max(0, min(int(idx), len(self.model.revisions) - 1))
+            self.status_note = ""
+            self.render_detail()
+
+    def action_nav(self, direction: str) -> None:
+        if self.model is None:
+            return
+        if self.active_tab == 1:  # Trajectories
+            lanes = self.model.lanes
+            if not lanes:
+                return
+            if direction in ("up", "down"):
+                delta = -1 if direction == "up" else 1
+                self.sel_lane = (self.sel_lane + delta) % len(lanes)
+                self.sel_event = -1
+                self._turn_focused = False
+            elif direction in ("left", "right"):
+                lane = lanes[self.sel_lane]
+                if not lane.events:
+                    return
+                cur = self.sel_event if 0 <= self.sel_event < len(lane.events) else len(lane.events) - 1
+                delta = -1 if direction == "left" else 1
+                self.sel_event = max(0, min(len(lane.events) - 1, cur + delta))
+                self._turn_focused = True
+        elif self.active_tab == 2:  # Revisions
+            if self.model.revisions and direction in ("up", "down"):
+                delta = -1 if direction == "up" else 1
+                self.focus_rev = (self.focus_rev + delta) % len(self.model.revisions)
+        elif self.active_tab == 3:  # Relations
+            total_rels = len(self.model.relations) + len(self.model.historical_relations)
+            if total_rels and direction in ("up", "down"):
+                delta = -1 if direction == "up" else 1
+                self.focus_rel = (self.focus_rel + delta) % total_rels
+        self.status_note = ""
+        self.render_detail()
+
+    # ------------------------------------------------------------------ block actions
+    def action_toggle_theme(self) -> None:
+        try:
+            self.tui.execute_key_action("k", {})
+        except Exception:
+            self.tui.theme_mode = "light" if self.theme_name == "dark" else "dark"
+        self.render_detail()
+
+    def action_cycle_target(self) -> None:
+        if self.model and self.model.wells:
+            keys = [w.key for w in self.model.wells]
+            cur = self.target_well.key if self.target_well else keys[0]
+            nxt = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else keys[0]
+            self.target_well = next(w for w in self.model.wells if w.key == nxt)
+            self.tui.selected_agent_id = self.target_well.agent_id
+            self.status_note = f"Target window → [{self.target_well.key}] {self.target_well.agent_id}"
+            self.render_detail()
+
+    def action_inject_full(self) -> None:
         self.dismiss("inject")
+
+    def action_inject_summary(self) -> None:
+        self.dismiss("inject_summary")
 
     def action_grab(self) -> None:
         self.dismiss("grab")
 
+    def action_space_action(self) -> None:
+        if self.active_tab == 1 and self._turn_focused:
+            self.action_grab_turn()
+        else:
+            self.dismiss("grab")
+
+    def action_grab_turn(self) -> None:
+        lane, ev = self._current_lane_and_event()
+        if ev is None or self.model is None:
+            self.dismiss("grab")
+            return
+        node = self.tui.lake.get_concept(self.node_id, include_tombstoned=True)
+        if node is not None and ev.value.strip() == (node.active_value or "").strip():
+            self.dismiss("grab")
+            return
+        cat_map = {"belief": "architecture", "decision": "decision", "idea": "task", "fact": "config", "conflict": "constraint"}
+        cat = cat_map.get(ev.kind, "architecture")
+        cname = f"{self.model.canonical_name}_t{ev.turn_id}_r{ev.rev_num}"
+        existing = self.tui.lake.get_concept(cname, include_tombstoned=True)
+        if existing is None:
+            created = self.tui.lake.create_concept(
+                canonical_name=cname,
+                category=cat,
+                value=ev.value,
+                confidence=ev.confidence,
+                provenance_type=ev.provenance_type,
+                source_agent_id=lane.agent_id if lane else "operator",
+                timestamp=ev.timestamp or None,
+            )
+            try:
+                self.tui.lake.add_edge(created.node_id, self.node_id, "derived_from", weight=0.9)
+            except Exception:
+                pass
+            target_id = created.node_id
+        else:
+            target_id = existing.node_id
+        self.dismiss(f"grab_node:{target_id}")
+
     def action_pin(self) -> None:
         node = self.tui.lake.get_concept(self.node_id, include_tombstoned=True)
         if node is not None and hasattr(self.tui.lake, "pin_concept"):
-            self.tui.lake.pin_concept(node.canonical_name, not node.pinned)
+            new_state = not node.pinned
+            self.tui.lake.pin_concept(node.canonical_name, new_state)
+            self.status_note = f"{'Pinned' if new_state else 'Unpinned'} '{node.canonical_name}'"
         self.render_detail()
+
+    def action_update_concept(self) -> None:
+        node = self.tui.lake.get_concept(self.node_id, include_tombstoned=True)
+        if node is None:
+            return
+
+        def _done(res: Optional[Dict[str, Any]]) -> None:
+            if res and res.get("op") in ("update", "delete", "pin_inject", "nl"):
+                op = res["op"]
+                key_map = {"update": "u", "delete": "d", "pin_inject": "p", "nl": "nl"}
+                pl = res.get("payload") or res
+                try:
+                    self.tui.execute_key_action(key_map[op], pl)
+                    self.status_note = f"Updated '{node.canonical_name}'"
+                except Exception as exc:
+                    self.status_note = f"Update error: {exc}"
+            self.render_detail()
+
+        self.app.push_screen(
+            ConceptCrudScreen(self.tui, node_id_or_name=node.canonical_name, is_create=False, theme_mode=self.theme_name),
+            _done,
+        )
+
+    def action_time_travel(self) -> None:
+        default_ts = ""
+        if self.active_tab == 2 and self.model and self.model.revisions:
+            revs = list(reversed(self.model.revisions))
+            rev = revs[max(0, min(self.focus_rev, len(revs) - 1))]
+            default_ts = f"{rev.timestamp:.3f}" if rev.timestamp else ""
+        else:
+            _, ev = self._current_lane_and_event()
+            if ev and ev.timestamp:
+                default_ts = f"{ev.timestamp:.3f}"
+
+        def _submit(values: Optional[Dict[str, str]]) -> None:
+            if values is None:
+                return
+            self._apply_time_travel(values.get("as_of", "").strip())
+
+        self.app.push_screen(
+            PromptScreen(
+                "[t] Time-travel snapshot",
+                [("as_of", "Unix timestamp (blank = LIVE)", default_ts)],
+                hint="Inspect ContextLake.snapshot(as_of) at this revision",
+                theme_mode=self.theme_name,
+            ),
+            _submit,
+        )
+
+    def action_time_travel_rev(self, ts: float) -> None:
+        self._apply_time_travel(f"{float(ts):.6f}" if ts else "")
+
+    def _apply_time_travel(self, raw_ts: str) -> None:
+        try:
+            as_of = float(raw_ts) if raw_ts else None
+        except ValueError:
+            self.status_note = f"Invalid timestamp: {raw_ts!r}"
+            self.render_detail()
+            return
+        try:
+            self.tui.execute_key_action("t", {"as_of": as_of})
+            if as_of is None:
+                self.status_note = "Returned to LIVE mode"
+            else:
+                snap = self.tui.lake.snapshot(as_of)
+                match = next((b for b in snap.get("beliefs", []) if b.get("node_id") == self.node_id), None)
+                self.status_note = (
+                    f"as_of {as_of:.0f}: “{str(match['value'])[:46]}”" if match else f"as_of {as_of:.0f}: not created yet"
+                )
+        except Exception as exc:
+            self.status_note = f"Time-travel error: {exc}"
+        self.render_detail()
+
+    def action_open_session(self) -> None:
+        lane, _ = self._current_lane_and_event()
+        if lane is None:
+            self.status_note = "No trajectory session selected"
+            self.render_detail()
+            return
+        sess = self.tui.lake.get_agent_session(lane.agent_id) if hasattr(self.tui.lake, "get_agent_session") else None
+        if sess is None:
+            self.status_note = f"'{lane.agent_id}' is not an open agent window"
+            self.render_detail()
+            return
+
+        def _done(res: Optional[Dict[str, Any]]) -> None:
+            if res and res.get("op") in ("upsert", "compact", "delete"):
+                op = res["op"]
+                try:
+                    if op == "upsert":
+                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
+                    elif op == "compact":
+                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
+                        self.tui.execute_key_action("p", {"agent_id": res["payload"]["agent_id"], "query": "compaction"})
+                    elif op == "delete":
+                        self.tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
+                except Exception as exc:
+                    self.status_note = f"Session error: {exc}"
+            self.render_detail()
+
+        self.app.push_screen(AgentCrudScreen(self.tui, agent_id=lane.agent_id, theme_mode=self.theme_name), _done)
+
+    def action_enter_action(self) -> None:
+        if self.active_tab == 3 and self.model:
+            all_rels = self.model.relations + self.model.historical_relations
+            if all_rels:
+                rel = all_rels[max(0, min(self.focus_rel, len(all_rels) - 1))]
+                self.action_open_relation(rel.other_id)
+                return
+        if self.active_tab == 2 and self.model and self.model.revisions:
+            revs = list(reversed(self.model.revisions))
+            rev = revs[max(0, min(self.focus_rev, len(revs) - 1))]
+            self.action_time_travel_rev(rev.timestamp)
+            return
+        self.action_open_session()
+
+    def action_open_relation(self, other_id: str) -> None:
+        if not other_id or other_id == self.node_id:
+            return
+        other = self.tui.lake.get_concept(other_id, include_tombstoned=True)
+        if other is None:
+            self.status_note = f"Linked node {other_id[:12]} not found"
+            self.render_detail()
+            return
+        self.app.push_screen(
+            BlockDetailScreen(self.tui, other.node_id, self.target_well),
+            lambda _: self.render_detail(),
+        )
+
+    def action_add_relation(self) -> None:
+        node = self.tui.lake.get_concept(self.node_id, include_tombstoned=True)
+        if node is None:
+            return
+
+        def _submit(values: Optional[Dict[str, str]]) -> None:
+            if not values:
+                return
+            tgt_name = values.get("target", "").strip()
+            rel_type = values.get("relation_type", "depends_on").strip() or "depends_on"
+            tgt = self.tui.lake.get_concept(tgt_name, include_tombstoned=False)
+            if tgt is None:
+                self.status_note = f"Target concept '{tgt_name}' not found"
+                self.render_detail()
+                return
+            try:
+                self.tui.lake.add_edge(node.node_id, tgt.node_id, rel_type, weight=0.9)
+                self.status_note = f"Added {rel_type} → {tgt.canonical_name}"
+            except Exception as exc:
+                self.status_note = f"Edge error: {exc}"
+            self.render_detail()
+
+        self.app.push_screen(
+            PromptScreen(
+                f"[+] Add relation from {node.canonical_name}",
+                [
+                    ("target", "Target concept name or ID", ""),
+                    ("relation_type", "Relation type", "depends_on"),
+                ],
+                hint="depends_on | configures | implements | verified_by | conflicts_with",
+                theme_mode=self.theme_name,
+            ),
+            _submit,
+        )
 
     def action_close(self) -> None:
         self.dismiss(None)
+
 
 
 def build_inventory_report(tui: Any) -> Tuple[str, str]:

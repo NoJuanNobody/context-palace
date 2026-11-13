@@ -588,3 +588,79 @@ def drop_preview(block: Block, well: Well, fidelity: str = "full") -> Tuple[str,
         + ("fits under 80%" if fits else "over the 80% compaction line")
     )
     return line, fits
+
+
+def suggest_blocks_for_well(
+    blocks: Sequence[Block],
+    well: Optional[Well],
+    cycle_offset: int = 0,
+    limit: int = 3,
+) -> List[Block]:
+    """Rank uninjected blocks suited for `well` (pinned, hot, high-confidence) rotated by `cycle_offset`."""
+    already = set(well.injected) if well is not None else set()
+    headroom = max(0, int(well.max_tokens * COMPACT_AT) - well.used) if well is not None else 0
+    pool = [b for b in blocks if b.name not in already]
+    if not pool:
+        pool = list(blocks)
+    if not pool:
+        return []
+
+    def _score(b: Block) -> Tuple[int, int, int, float, float]:
+        fits = 1 if (well is None or b.tokens <= headroom or b.summary_tokens <= headroom) else 0
+        return (
+            1 if b.pinned else 0,
+            fits,
+            1 if b.hot else 0,
+            b.confidence,
+            b.updated_at,
+        )
+
+    ranked = sorted(pool, key=_score, reverse=True)
+    off = cycle_offset % len(ranked)
+    rotated = ranked[off:] + ranked[:off]
+    return rotated[: max(1, limit)]
+
+
+def render_next_strip(
+    suggested: Sequence[Block],
+    target_well: Optional[Well],
+    width: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+) -> Text:
+    """Render the 3-row v3 `NEXT suggested for [k] ... [n] cycle · space grab` queue strip."""
+    w = max(20, width)
+    g = CellGrid(w, 3, Style(color=ink, bgcolor=bg))
+    g.put(0, 0, "─" * w, _st(ink16, bg))
+    g.put(0, 1, "NEXT", _st(ink, bg, True))
+    if target_well is not None:
+        who = target_well.label or target_well.agent_id
+        sub = f"  suggested for [{target_well.key}] {who}  ·  "
+    else:
+        sub = "  suggested blocks  ·  "
+    nx_hdr = 4
+    g.put(nx_hdr, 1, sub[: max(0, w - nx_hdr)], _st(ink45, bg))
+    cyc_x = nx_hdr + len(sub)
+    cyc_meta = _click_meta("cycle_suggested")
+    if cyc_x + 10 <= w:
+        g.put(cyc_x, 1, "[n] cycle", _st(ink, bg, True, cyc_meta))
+        rest_x = cyc_x + 9
+        if rest_x + 14 <= w:
+            g.put(rest_x, 1, "  ·  space grab", _st(ink45, bg))
+    x = 0
+    for b in suggested:
+        if x + MIN_W > w:
+            break
+        bw = min(max(MIN_W, min(26, len(b.name) + 6)), w - x)
+        if bw < MIN_W:
+            break
+        draw_brick(
+            g, x, 2, bw, b, mode, bg, ink, state="hot", rows=1,
+            meta=_click_meta("click_suggested", b.node_id),
+        )
+        x += bw + 1
+    return g.to_text()
+
