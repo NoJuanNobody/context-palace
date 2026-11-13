@@ -1666,6 +1666,12 @@ class BlocksScreen(Screen[None]):
             match = next((w.key for w in self.wells if w.agent_id == preferred), None)
             self.target_key = match or (self.wells[0].key if self.wells else None)
 
+    def _pane_width(self, selector: str) -> int:
+        try:
+            return self.query_one(selector).content_size.width
+        except Exception:
+            return 0
+
     def _lake_size(self) -> Tuple[int, int]:
         pane = self.query_one("#blocks-lake-pane")
         w, h = pane.content_size.width, pane.content_size.height
@@ -1741,9 +1747,9 @@ class BlocksScreen(Screen[None]):
         from context_palace.blocks import GLYPH, KIND_COLORS, KINDS
 
         top = Table.grid(expand=True)
-        top.add_column(justify="left")
-        top.add_column(justify="right")
-        left = Text()
+        top.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+        top.add_column(justify="right", no_wrap=True)
+        left = Text(no_wrap=True, overflow="ellipsis")
         left.append("Context Palace", style=th.s_strong)
         left.append("  /  Blocks", style=th.s_45)
         if self.grabbed is not None:
@@ -1767,9 +1773,13 @@ class BlocksScreen(Screen[None]):
             legend.append(GLYPH[k] + " ", style=Style(color=gc if on else th.ink_28, bold=True))
             legend.append(f"{k} {n}", style=(th.s_strong if self.kind_filter == k else th.s_ink) if on else th.s_28)
             legend.append("   ")
-        legend.append("longer brick = more tokens (≈4 chars/tok, log scale)", style=th.s_45)
+        avail = self._pane_width("#blocks-header")
         if self.kind_filter:
-            legend.append(f"   · filter: {self.kind_filter} [f]", style=th.s_strong)
+            legend.append(f"· filter: {self.kind_filter} [f]   ", style=th.s_strong)
+        hint = "longer brick = more tokens (≈4 chars/tok, log scale)"
+        if not avail or legend.cell_len + len(hint) <= avail:
+            legend.append(hint, style=th.s_45)
+        legend.no_wrap, legend.overflow = True, "ellipsis"  # never wrap: the header is exactly 2 rows
         return Group(top, legend)
 
     def _inspector(self, th: Any) -> Any:
@@ -1788,14 +1798,16 @@ class BlocksScreen(Screen[None]):
         l1.append(f"   {shape} {cat_label.lower()}", style=th.s_45)
         if b.pinned:
             l1.append("   ● pinned", style=th.s_strong)
+        l1.no_wrap, l1.overflow = True, "ellipsis"
         l2 = Text(
             f"conf {b.confidence:.2f}   footprint ~{fmt_tokens(b.tokens)} tok   updated {fmt_age(_time.time() - b.updated_at)} ago",
-            style=th.s_45,
+            style=th.s_45, overflow="ellipsis", no_wrap=True,
         )
         wl = self.target_well()
         if self.grabbed is not None and wl is not None:
             line, fits = drop_preview(b, wl)
-            l3 = Text(line, style=th.s_strong if fits else Style(color=KIND_COLORS[self.theme_name]["conflict"][4], bold=True))
+            l3 = Text(line, style=th.s_strong if fits else Style(color=KIND_COLORS[self.theme_name]["conflict"][4], bold=True),
+                      overflow="ellipsis", no_wrap=True)
         else:
             body = (b.value or b.summary or "").replace("\n", " ")
             l3 = Text(f"“{body[:400]}”" if body else "(no value)", style=th.s_ink, overflow="ellipsis", no_wrap=True)
@@ -1808,15 +1820,19 @@ class BlocksScreen(Screen[None]):
             else [("space", "Grab"), ("↑↓←→", "Move"), ("⏎", "Open"), ("i", "Inject"), ("1-9", "Target"),
                   ("p", "Pin"), ("f", "Filter"), ("k", "Theme"), ("b", "Palace")]
         )
-        t = Text()
-        for k, d in keys:
-            t.append("[", style=th.s_45)
-            t.append(k, style=th.s_strong)
-            t.append("] ", style=th.s_45)
-            t.append(d + "  ", style=th.s_ink)
+        avail = self._pane_width("#blocks-footer")
         msg = getattr(self.tui, "status_message", "")
-        if msg:
-            t.append("│ " + msg[:90], style=th.s_45)
+        for gap, with_msg, drop in (("  ", True, 0), ("  ", False, 0), (" ", False, 0), (" ", False, 1)):
+            t = Text(no_wrap=True, overflow="ellipsis")
+            for k, d in keys[: len(keys) - drop]:
+                t.append("[", style=th.s_45)
+                t.append(k, style=th.s_strong)
+                t.append("] ", style=th.s_45)
+                t.append(d + gap, style=th.s_ink)
+            if msg and with_msg:
+                t.append("│ " + msg[:90], style=th.s_45)
+            if not avail or t.cell_len <= avail:
+                break
         return t
 
     # ------------------------------------------------------------------ actions
