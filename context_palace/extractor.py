@@ -22,6 +22,7 @@ from context_palace.models import (
     cosine_similarity,
     estimate_tokens,
 )
+from context_palace.secrets import sanitize_secret_node_value, scrub_text
 
 DISTINCT_ATTRIBUTE_TOKENS: Set[str] = {
     "host",
@@ -212,6 +213,7 @@ class IncrementalDeltaExtractor:
         if not text or not text.strip():
             return [], []
 
+        text = scrub_text(text)
         now = float(timestamp) if timestamp is not None else time.time()
         default_conf = PROVENANCE_DEFAULT_CONFIDENCE.get(provenance_type, 0.85)
 
@@ -225,13 +227,16 @@ class IncrementalDeltaExtractor:
             clause: str = "",
             override_category: Optional[str] = None,
         ) -> Optional[ConceptNode]:
-            c_name = self._normalize_name(raw_key)
-            c_val = self._normalize_value(raw_val)
+            c_name = scrub_text(self._normalize_name(raw_key))
+            c_val = scrub_text(self._normalize_value(raw_val))
             if not c_name or not c_val or len(c_name) < 2:
                 return None
             category = override_category or self._classify_category(c_name, c_val, clause)
+            summary = scrub_text(clause.strip()) if clause.strip() else scrub_text(f"{c_name}: {c_val}")
+            if (category or "").lower() == "secret":
+                category = "secret"
+                c_val, summary = sanitize_secret_node_value(c_name, c_val, summary)
             emb = compute_text_embedding(f"{c_name} {c_val}")
-            summary = clause.strip() if clause.strip() else f"{c_name}: {c_val}"
             if len(summary) > 160:
                 summary = summary[:157] + "..."
 
@@ -707,7 +712,7 @@ class IncrementalDeltaExtractor:
             if turn_index > max_turn_index:
                 max_turn_index = turn_index
 
-            text = str(turn.get("content") or turn.get("text") or turn.get("message") or "")
+            text = scrub_text(str(turn.get("content") or turn.get("text") or turn.get("message") or ""))
             added_tokens += estimate_tokens(text)
 
             turn_ts = float(turn.get("timestamp") or (base_ts + idx * 0.001))

@@ -672,10 +672,18 @@ class MemoryPalaceTUI:
             return self.handle_command(f"a {msg}".strip())
 
         if action_key == "c":
-            canonical_name = payload["canonical_name"]
+            from context_palace.secrets import sanitize_secret_node_value, scrub_text
+
+            canonical_name = scrub_text(payload["canonical_name"])
             category = payload.get("category", "architecture")
             value = payload.get("value", payload.get("active_value", ""))
             summary = payload.get("summary", "")
+            if str(category).strip().lower() == "secret":
+                category = "secret"
+                value, summary = sanitize_secret_node_value(canonical_name, value, summary)
+            else:
+                value = scrub_text(value)
+                summary = scrub_text(summary)
             confidence = float(payload.get("confidence", 0.9))
             source_agent_id = payload.get("source_agent_id", "operator_tui")
             provenance_type = payload.get("provenance_type", "operator_crud")
@@ -740,6 +748,8 @@ class MemoryPalaceTUI:
             }
 
         if action_key == "u":
+            from context_palace.secrets import sanitize_secret_node_value, scrub_text
+
             identifier = payload.get("node_id_or_name") or payload.get("canonical_name") or payload.get("node_id")
             if not identifier:
                 raise ValueError("Missing 'node_id_or_name' in payload for update action 'u'.")
@@ -752,6 +762,19 @@ class MemoryPalaceTUI:
             timestamp = payload.get("timestamp")
             category = payload.get("category")
             new_canonical_name = payload.get("new_canonical_name")
+
+            if new_canonical_name is not None:
+                new_canonical_name = scrub_text(new_canonical_name)
+            existing_target = self.lake.get_concept(identifier, include_tombstoned=True) if hasattr(self.lake, "get_concept") else None
+            effective_cat = category or (getattr(existing_target, "category", "") if existing_target else "")
+            effective_name = new_canonical_name or (getattr(existing_target, "canonical_name", str(identifier)) if existing_target else str(identifier))
+            if str(effective_cat).strip().lower() == "secret":
+                new_value, sec_summary = sanitize_secret_node_value(effective_name, new_value, summary or "")
+                summary = sec_summary
+            else:
+                new_value = scrub_text(new_value)
+                if summary is not None:
+                    summary = scrub_text(summary)
 
             update_kwargs: Dict[str, Any] = {
                 "node_id_or_name": identifier,
@@ -1020,6 +1043,7 @@ class MemoryPalaceTUI:
         if action_key == "dnd":
             import os
             import re
+            from context_palace.secrets import scrub_metadata, scrub_text
             from context_palace.summarizer import get_session_topic_summary, summarize_concept
 
             op = str(payload.get("op") or "lake_to_window").strip().lower()
@@ -1055,9 +1079,10 @@ class MemoryPalaceTUI:
                     if node.canonical_name not in auto:
                         auto.append(node.canonical_name)
                     sess.metadata["injection_auto_pinned"] = auto
+                sess.metadata = scrub_metadata(sess.metadata)
                 self.lake.upsert_agent_session(sess)
                 c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
-                short_topic = c_info["short_topic"]
+                short_topic = scrub_text(c_info["short_topic"])
                 sidecar_dir = os.path.expanduser("~/.context_palace/capsules")
                 sidecar_path = os.path.join(sidecar_dir, f"{agent_id}.md")
                 cap_res = self.execute_key_action(

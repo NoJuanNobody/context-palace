@@ -28,6 +28,7 @@ from context_palace.models import (
     estimate_tokens,
 )
 from context_palace.retrieval import DualDirectionRetriever
+from context_palace.secrets import sanitize_secret_node_value, scrub_metadata, scrub_text
 
 # Alias for ConceptNode in memory palace conversations
 MemoryNode = ConceptNode
@@ -408,7 +409,9 @@ class ConversationalMemoryPalace:
         Executes the classified intent against self.lake, self.retriever, self.consensus, and self.registry.
         Appends ConversationTurns to self.history, tracks token headroom, and returns a structured response dict.
         """
+        message = scrub_text(message)
         intent, params = self.classify_intent(message)
+        params = scrub_metadata(params)
         now_ts = time.time()
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -428,22 +431,29 @@ class ConversationalMemoryPalace:
         # 1. Intent: remember
         # ---------------------------------------------------------------------
         if intent == "remember":
-            content = params.get("content", "").strip()
+            content = scrub_text(params.get("content", "").strip())
             mem_type = params.get("memory_type", "fact")
             kv_match = re.match(r"^([a-zA-Z0-9_]+)\s+(?:is|=)\s+(.+)$", content, flags=re.IGNORECASE)
             if kv_match:
-                canonical_name = kv_match.group(1).strip()
+                canonical_name = scrub_text(kv_match.group(1).strip())
                 active_val = kv_match.group(2).strip()
             else:
-                canonical_name = self._derive_canonical_name(content)
+                canonical_name = scrub_text(self._derive_canonical_name(content))
                 active_val = content
+
+            if str(mem_type).strip().lower() == "secret":
+                mem_type = "secret"
+                active_val, node_summary = sanitize_secret_node_value(canonical_name, active_val)
+            else:
+                active_val = scrub_text(active_val)
+                node_summary = scrub_text(f"{canonical_name}: {active_val[:120]}")
 
             new_node = ConceptNode(
                 node_id=f"node-{uuid.uuid4().hex[:10]}",
                 canonical_name=canonical_name,
                 category=mem_type,
                 active_value=active_val,
-                summary=f"{canonical_name}: {active_val[:120]}",
+                summary=node_summary,
                 confidence=0.95,
                 pinned=False,
                 embedding=compute_text_embedding(f"{canonical_name} {mem_type} {active_val}"),
@@ -592,16 +602,23 @@ class ConversationalMemoryPalace:
                 answer = f"Target memory '{target}' not found to update. Use /remember to store it as a new memory."
             else:
                 # Create a new superseding concept node
+                new_content = scrub_text(new_content)
                 new_cat = self._extract_memory_type(new_content) if self._extract_memory_type(new_content) != "fact" else old_node.category
+                if str(new_cat).strip().lower() == "secret":
+                    new_cat = "secret"
+                    clean_new_content, clean_new_summary = sanitize_secret_node_value(old_node.canonical_name, new_content)
+                else:
+                    clean_new_content = scrub_text(new_content)
+                    clean_new_summary = scrub_text(f"{old_node.canonical_name}: {clean_new_content[:120]}")
                 new_node = ConceptNode(
                     node_id=f"node-{uuid.uuid4().hex[:10]}",
                     canonical_name=old_node.canonical_name,
                     category=new_cat,
-                    active_value=new_content,
-                    summary=f"{old_node.canonical_name}: {new_content[:120]}",
+                    active_value=clean_new_content,
+                    summary=clean_new_summary,
                     confidence=0.95,
                     pinned=old_node.pinned,
-                    embedding=compute_text_embedding(f"{old_node.canonical_name} {new_content}"),
+                    embedding=compute_text_embedding(f"{old_node.canonical_name} {clean_new_content}"),
                     source_agent_id=self.agent_name,
                     created_at=now_ts,
                     updated_at=now_ts,
@@ -858,6 +875,8 @@ class ConversationalMemoryPalace:
         # ---------------------------------------------------------------------
         # Turn Recording & Token Accounting
         # ---------------------------------------------------------------------
+        message = scrub_text(message)
+        answer = scrub_text(answer)
         user_turn = ConversationTurn(
             turn_id=f"turn-{uuid.uuid4().hex[:8]}",
             role="user",
@@ -865,7 +884,7 @@ class ConversationalMemoryPalace:
             intent=intent,
             cited_node_ids=[],
             timestamp=now_iso,
-            metadata={"intent_params": params},
+            metadata=scrub_metadata({"intent_params": params}),
         )
         assistant_turn = ConversationTurn(
             turn_id=f"turn-{uuid.uuid4().hex[:8]}",

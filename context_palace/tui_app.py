@@ -1816,7 +1816,11 @@ class BlocksScreen(Screen[None]):
                 Text("[s] " + sline, style=th.s_ink, overflow="ellipsis", no_wrap=True),
             )
         else:
-            body = (b.value or b.summary or "").replace("\n", " ")
+            if b.category == "secret":
+                from context_palace.secrets import format_secret_block_line
+                body = format_secret_block_line(b.name, b.value)
+            else:
+                body = (b.value or b.summary or "").replace("\n", " ")
             l3 = Text(f"“{body[:400]}”" if body else "(no value)", style=th.s_ink, overflow="ellipsis", no_wrap=True)
         return Group(l1, l2, l3)
 
@@ -2175,9 +2179,27 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         parts.append(Text(sub_line.ljust(width),
                           style=Style(color=hf, bgcolor=hb)))
         parts.append(Text(""))
-        parts.append(Text(node.active_value or "(no value)", style=th.s_strong))
-        if node.summary and node.summary != node.active_value:
-            parts.append(Text(node.summary, style=th.s_60))
+        from context_palace.secrets import parse_secret_block_value
+        secret_meta = parse_secret_block_value(node.active_value or "")
+        if secret_meta is not None:
+            sec_tbl = Table.grid(padding=(0, 2))
+            sec_tbl.add_column(style=th.s_45)
+            sec_tbl.add_column(style=th.s_strong)
+            for label, key in (
+                ("env var", "env_var"),
+                ("service", "service"),
+                ("account", "account"),
+                ("provider", "provider"),
+                ("secret ref", "ref"),
+                ("fingerprint", "fingerprint"),
+            ):
+                if secret_meta.get(key):
+                    sec_tbl.add_row(label, str(secret_meta[key]))
+            parts.append(sec_tbl)
+        else:
+            parts.append(Text(node.active_value or "(no value)", style=th.s_strong))
+            if node.summary and node.summary != node.active_value:
+                parts.append(Text(node.summary, style=th.s_60))
         parts.append(Text(""))
 
         stats = Table.grid(padding=(0, 2))

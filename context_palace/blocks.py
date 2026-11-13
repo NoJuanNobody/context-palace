@@ -34,6 +34,7 @@ KIND_OF_CATEGORY: Dict[str, str] = {
     "tool": "fact",
     "hook": "fact",
     "security": "fact",
+    "secret": "fact",
 }
 KINDS: Tuple[str, ...] = ("belief", "idea", "decision", "fact", "conflict")
 GLYPH: Dict[str, str] = {"belief": "◆", "idea": "✦", "decision": "▲", "fact": "■", "conflict": "✕"}

@@ -12,6 +12,14 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from context_palace.secrets import (
+    format_secret_block_line,
+    parse_secret_block_value,
+    scan_text,
+    scrub_metadata,
+    scrub_text,
+)
+
 ACRONYM_MAP: Dict[str, str] = {
     "tui": "TUI",
     "ui": "UI",
@@ -159,6 +167,11 @@ def is_substantive_prompt(text: str) -> bool:
         return False
     if re.match(r"^(sk-[a-zA-Z0-9\-_]{16,}|ghp_[a-zA-Z0-9]{16,}|xox[baprs]-[a-zA-Z0-9\-]+)$", s):
         return False
+    scan_res = scan_text(s)
+    if scan_res.get("has_leaks"):
+        remainder = re.sub(r"<REDACTED_[^>]+>", "", scan_res.get("redacted_text", "")).strip()
+        if not remainder or not re.findall(r"[A-Za-z]{2,}", remainder):
+            return False
     without_urls = re.sub(r"https?://\S+", "", s).strip()
     if not without_urls:
         return False
@@ -257,6 +270,22 @@ def summarize_concept(
     Return a human-readable 3-5 word `short_topic` and a `plain_english` explanation
     for a ConceptNode so the user can always tell what the concept is about.
     """
+    canonical_name = scrub_text(canonical_name or "")
+    active_value = scrub_text(active_value or "")
+    summary = scrub_text(summary or "")
+
+    parsed_secret = parse_secret_block_value(active_value)
+    if (category or "").strip().lower() == "secret" or parsed_secret is not None:
+        env_var = (parsed_secret or {}).get("env_var") or canonical_name.upper()
+        topic_src = re.sub(r"[_/\-]+", " ", env_var).strip() or canonical_name
+        short_topic = summarize_3_to_5_words(f"{topic_src} Secret", fallback="Secret Reference")
+        plain = (
+            format_secret_block_line(canonical_name, active_value)
+            if parsed_secret is not None
+            else (active_value or summary or short_topic)
+        )
+        return {"short_topic": short_topic, "plain_english": scrub_text(plain)}
+
     name_clean = re.sub(r"[_/\-]+", " ", canonical_name or "").strip()
     val_clean = clean_sentence_preview(active_value or summary or "", max_len=80)
 
@@ -398,12 +427,16 @@ def extract_transcript_summary(path_or_text: str) -> Dict[str, Any]:
     latest_topic = summarize_3_to_5_words(topic_source)
     initial_topic = summarize_3_to_5_words(assistant_summaries[0] if assistant_summaries and generic_latest else first_txt)
 
-    readable_latest = assistant_summaries[-1] if (assistant_summaries and generic_latest) else clean_sentence_preview(latest_txt, max_len=88)
-    readable_first = assistant_summaries[0] if assistant_summaries else clean_sentence_preview(first_txt, max_len=88)
+    readable_latest = scrub_text(
+        assistant_summaries[-1] if (assistant_summaries and generic_latest) else clean_sentence_preview(latest_txt, max_len=88)
+    )
+    readable_first = scrub_text(
+        assistant_summaries[0] if assistant_summaries else clean_sentence_preview(first_txt, max_len=88)
+    )
 
     return {
-        "topic_summary": latest_topic,
-        "initial_topic_summary": initial_topic,
+        "topic_summary": scrub_text(latest_topic),
+        "initial_topic_summary": scrub_text(initial_topic),
         "latest_prompt": readable_latest,
         "first_prompt": readable_first,
         "latest_turn": latest_turn,
@@ -411,8 +444,8 @@ def extract_transcript_summary(path_or_text: str) -> Dict[str, Any]:
         "substantive_prompts": [
             {
                 "turn_id": t_no,
-                "topic_summary": summarize_3_to_5_words(txt),
-                "prompt": clean_sentence_preview(txt, max_len=110),
+                "topic_summary": scrub_text(summarize_3_to_5_words(txt)),
+                "prompt": scrub_text(clean_sentence_preview(txt, max_len=110)),
             }
             for t_no, txt in substantive[-3:]
         ],
@@ -467,20 +500,23 @@ def sync_session_topics_to_lake(lake: Any, sessions: List[Any]) -> int:
         info = extract_transcript_summary(tp)
         topic = info.get("topic_summary") or "Active Coding Session"
         initial = info.get("initial_topic_summary") or topic
-        latest_prompt = info.get("latest_prompt") or topic
-        first_prompt = info.get("first_prompt") or latest_prompt
+        topic = scrub_text(info.get("topic_summary") or "General Topic")
+        initial = scrub_text(info.get("initial_topic_summary") or topic)
+        latest_prompt = scrub_text(info.get("latest_prompt") or topic)
+        first_prompt = scrub_text(info.get("first_prompt") or latest_prompt)
 
         if isinstance(getattr(sess, "metadata", None), dict):
             sess.metadata["topic_summary"] = topic
             sess.metadata["initial_topic_summary"] = initial
             sess.metadata["latest_prompt"] = latest_prompt
+            sess.metadata = scrub_metadata(sess.metadata)
 
         slug_words = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", topic)[:4]]
         if not slug_words:
             continue
-        canonical_name = "_".join(slug_words)
-        value_text = latest_prompt if latest_prompt else topic
-        summary_text = f"[{sess.agent_id}] {topic}: {latest_prompt}"
+        canonical_name = scrub_text("_".join(slug_words))
+        value_text = scrub_text(latest_prompt if latest_prompt else topic)
+        summary_text = scrub_text(f"[{sess.agent_id}] {topic}: {latest_prompt}")
 
         category = "task"
         low_comb = f"{topic} {latest_prompt}".lower()
@@ -554,6 +590,7 @@ CATEGORY_SHAPE_MAP: Dict[str, Tuple[str, str]] = {
     "decision": ("■", "DECISION / UX NODE"),
     "constraint": ("◆", "CONSTRAINT / RULE NODE"),
     "security": ("◆", "SECURITY NODE"),
+    "secret": ("◆", "SECRET HANDLE (IN-TRANSIT)"),
     "test": ("●", "VERIFIED TEST NODE"),
     "hook": ("●", "HOOK NODE"),
     "task": ("▲", "ACTIVE TASK NODE"),

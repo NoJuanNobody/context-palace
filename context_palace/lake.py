@@ -21,6 +21,11 @@ from context_palace.models import (
     RelationEdge,
     compute_text_embedding,
 )
+from context_palace.secrets import (
+    sanitize_secret_node_value,
+    scrub_metadata,
+    scrub_text,
+)
 
 
 class ContextLake:
@@ -134,6 +139,7 @@ class ContextLake:
     def upsert_agent_session(self, session: AgentSession) -> AgentSession:
         now = session.updated_at if session.updated_at > 0 else time.time()
         session.updated_at = now
+        session.metadata = scrub_metadata(session.metadata or {})
         self._conn.execute(
             """
             INSERT INTO agent_sessions (
@@ -230,14 +236,21 @@ class ContextLake:
     ) -> ConceptNode:
         ts = timestamp if timestamp is not None else time.time()
         nid = node_id or f"node-{uuid.uuid4().hex[:10]}"
-        summary_text = summary or f"{canonical_name}: {value[:120]}"
-        emb = compute_text_embedding(f"{canonical_name} {value} {summary_text}")
+        clean_name = scrub_text(canonical_name.strip())
+        clean_category = category.strip() or "entity"
+        if clean_category.lower() == "secret":
+            clean_category = "secret"
+            clean_value, summary_text = sanitize_secret_node_value(clean_name, value, summary)
+        else:
+            clean_value = scrub_text(value)
+            summary_text = scrub_text(summary) if summary else scrub_text(f"{clean_name}: {clean_value[:120]}")
+        emb = compute_text_embedding(f"{clean_name} {clean_value} {summary_text}")
 
         node = ConceptNode(
             node_id=nid,
-            canonical_name=canonical_name.strip(),
-            category=category.strip() or "entity",
-            active_value=value,
+            canonical_name=clean_name,
+            category=clean_category,
+            active_value=clean_value,
             summary=summary_text,
             confidence=confidence,
             pinned=bool(pinned),
@@ -251,7 +264,7 @@ class ContextLake:
         rev = BeliefRevision(
             revision_id=f"rev-{uuid.uuid4().hex[:10]}",
             node_id=nid,
-            value=value,
+            value=clean_value,
             confidence=confidence,
             source_agent_id=source_agent_id,
             provenance_type=provenance_type,
@@ -348,16 +361,25 @@ class ContextLake:
             raise KeyError(f"Concept not found: {node_id_or_name}")
 
         ts = timestamp if timestamp is not None else time.time()
-        new_name = (canonical_name.strip() if canonical_name and canonical_name.strip() else existing.canonical_name)
+        new_name = scrub_text(canonical_name.strip()) if (canonical_name and canonical_name.strip()) else existing.canonical_name
         new_category = (category.strip() if category and category.strip() else existing.category)
-        new_summary = summary if summary is not None else f"{new_name}: {new_value[:120]}"
+        if new_category.lower() == "secret":
+            new_category = "secret"
+            clean_value, new_summary = sanitize_secret_node_value(
+                new_name,
+                new_value,
+                summary if summary is not None else "",
+            )
+        else:
+            clean_value = scrub_text(new_value)
+            new_summary = scrub_text(summary) if summary is not None else scrub_text(f"{new_name}: {clean_value[:120]}")
         new_pinned = existing.pinned if pinned is None else bool(pinned)
-        new_emb = compute_text_embedding(f"{new_name} {new_value} {new_summary}")
+        new_emb = compute_text_embedding(f"{new_name} {clean_value} {new_summary}")
 
         new_rev = BeliefRevision(
             revision_id=f"rev-{uuid.uuid4().hex[:10]}",
             node_id=existing.node_id,
-            value=new_value,
+            value=clean_value,
             confidence=confidence,
             source_agent_id=source_agent_id,
             provenance_type=provenance_type,
@@ -403,7 +425,7 @@ class ContextLake:
             (
                 new_name,
                 new_category,
-                new_value,
+                clean_value,
                 new_summary,
                 confidence,
                 1 if new_pinned else 0,
@@ -615,6 +637,7 @@ class ContextLake:
         return [float(r[0]) for r in rows]
 
     def record_belief_revision(self, revision: BeliefRevision) -> None:
+        revision.value = scrub_text(revision.value)
         self._conn.execute(
             """
             INSERT OR REPLACE INTO belief_revisions (
@@ -671,6 +694,7 @@ class ContextLake:
         )
 
     def record_conflict_event(self, event: ConflictResolutionEvent) -> None:
+        event.reason = scrub_text(event.reason)
         self._conn.execute(
             """
             INSERT OR REPLACE INTO conflict_events (

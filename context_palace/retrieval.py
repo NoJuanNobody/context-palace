@@ -18,6 +18,11 @@ from context_palace.models import (
     cosine_similarity,
     estimate_tokens,
 )
+from context_palace.secrets import (
+    format_secret_block_line,
+    parse_secret_block_value,
+    scrub_text,
+)
 
 CAPSULE_START_MARKER = "<!-- CONTEXT_PALACE_CAPSULE_START -->"
 CAPSULE_END_MARKER = "<!-- CONTEXT_PALACE_CAPSULE_END -->"
@@ -229,6 +234,13 @@ class DualDirectionRetriever:
         fidelity = meta.get("injected_fidelity") if isinstance(meta.get("injected_fidelity"), dict) else {}
         for n in packed_nodes:
             pin_badge = "[PINNED] " if n.pinned else ""
+            if n.category == "secret" or parse_secret_block_value(n.active_value) is not None:
+                handle_line = format_secret_block_line(n)
+                lines.append(
+                    f"  - {pin_badge}**{n.canonical_name}** [`secret`]: {handle_line} "
+                    f"*(conf={n.confidence:.2f}, src={n.source_agent_id})*"
+                )
+                continue
             if fidelity.get(n.canonical_name) == "summary":
                 # Summary-fidelity drop: only the short topic + plain-English line, never the full value.
                 from context_palace.summarizer import summarize_concept
@@ -240,9 +252,11 @@ class DualDirectionRetriever:
                     f"*(conf={n.confidence:.2f}, src={n.source_agent_id})*"
                 )
                 continue
-            summary_suffix = f" ({n.summary})" if n.summary and n.summary != n.active_value else ""
+            clean_val = scrub_text(n.active_value)
+            clean_sum = scrub_text(n.summary) if n.summary else ""
+            summary_suffix = f" ({clean_sum})" if clean_sum and clean_sum != clean_val else ""
             lines.append(
-                f"  - {pin_badge}**{n.canonical_name}** [`{n.category}`]: {n.active_value}{summary_suffix} "
+                f"  - {pin_badge}**{n.canonical_name}** [`{n.category}`]: {clean_val}{summary_suffix} "
                 f"*(conf={n.confidence:.2f}, src={n.source_agent_id})*"
             )
         if packed_edges:
@@ -252,7 +266,7 @@ class DualDirectionRetriever:
                 tgt_name = node_name_by_id.get(e.target_id, e.target_id)
                 lines.append(f"  - `{src_name}` --[{e.relation_type}]--> `{tgt_name}`")
         lines.append(CAPSULE_END_MARKER)
-        return "\n".join(lines)
+        return scrub_text("\n".join(lines))
 
     def build_context_capsule(
         self,
@@ -340,8 +354,10 @@ class DualDirectionRetriever:
                     else:
                         break
 
-        markdown_payload = self._render_capsule_markdown(
-            session, packed_nodes, packed_edges, node_name_by_id
+        markdown_payload = scrub_text(
+            self._render_capsule_markdown(
+                session, packed_nodes, packed_edges, node_name_by_id
+            )
         )
         capsule_tokens = estimate_tokens(markdown_payload)
         raw_equiv = (
@@ -376,7 +392,7 @@ class DualDirectionRetriever:
         """
         path = Path(target_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = capsule.markdown_payload.strip()
+        payload = scrub_text(capsule.markdown_payload.strip())
 
         if path.exists():
             existing = path.read_text(encoding="utf-8")

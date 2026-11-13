@@ -28,6 +28,16 @@ from context_palace.models import (
     compute_text_embedding,
     estimate_tokens,
 )
+from context_palace.secrets import (
+    check_secret_block,
+    exec_with_secret_blocks,
+    format_secret_block_line,
+    list_secret_blocks,
+    register_secret_block,
+    sanitize_secret_node_value,
+    scrub_metadata,
+    scrub_text,
+)
 from context_palace.tui import MemoryPalaceTUI, _call_compatible, _synthesize_chat_turn
 
 # Optional imports from inventory and conversation with graceful fallback
@@ -345,6 +355,7 @@ class _FallbackSQLiteContextLake:
     def upsert_agent_session(self, session: AgentSession) -> AgentSession:
         now = session.updated_at or time.time()
         session.updated_at = now
+        session.metadata = scrub_metadata(session.metadata or {})
         self.conn.execute(
             """
             INSERT INTO agent_sessions (
@@ -447,6 +458,14 @@ class _FallbackSQLiteContextLake:
         timestamp: Optional[float] = None,
     ) -> ConceptNode:
         ts = float(timestamp) if timestamp is not None else time.time()
+        canonical_name = scrub_text(canonical_name.strip())
+        category = (category or "").strip() or "entity"
+        if category.lower() == "secret":
+            category = "secret"
+            value, summary = sanitize_secret_node_value(canonical_name, value, summary)
+        else:
+            value = scrub_text(value)
+            summary = scrub_text(summary)
         existing = self.get_concept(canonical_name, include_tombstoned=True)
         if existing is not None:
             return self.update_concept(
@@ -552,6 +571,13 @@ class _FallbackSQLiteContextLake:
         node = self.get_concept(node_id_or_name, include_tombstoned=True)
         if node is None:
             raise KeyError(f"Concept {node_id_or_name!r} not found")
+        if (node.category or "").strip().lower() == "secret":
+            new_value, sec_sum = sanitize_secret_node_value(node.canonical_name, new_value, summary or "")
+            summary = sec_sum
+        else:
+            new_value = scrub_text(new_value)
+            if summary is not None:
+                summary = scrub_text(summary)
         ts = float(timestamp) if timestamp is not None else time.time()
         new_rev_id = f"rev_{uuid.uuid4().hex[:10]}"
         self.conn.execute(
@@ -869,10 +895,15 @@ class _FallbackRetriever:
         ]
         selected_nodes: List[ConceptNode] = []
         for n in nodes:
-            line = f"- **{n.canonical_name}** ({n.category}, conf={n.confidence:.2f}): {n.active_value}"
+            display_val = (
+                format_secret_block_line(n)
+                if (getattr(n, "category", "") == "secret")
+                else scrub_text(n.active_value)
+            )
+            line = f"- **{scrub_text(n.canonical_name)}** ({n.category}, conf={n.confidence:.2f}): {display_val}"
             lines.append(line)
             selected_nodes.append(n)
-        md = "\n".join(lines)
+        md = scrub_text("\n".join(lines))
         cap_tokens = estimate_tokens(md)
         raw_equiv = max(cap_tokens * 5, 2000)
         reduction = round((1.0 - (cap_tokens / max(1, raw_equiv))) * 100.0, 2)
@@ -894,7 +925,7 @@ class _FallbackRetriever:
     def inject_into_sidecar(self, capsule: ContextCapsule, sidecar_path: str | Path) -> Path:
         p = Path(sidecar_path).expanduser().resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(capsule.markdown_payload, encoding="utf-8")
+        p.write_text(scrub_text(capsule.markdown_payload), encoding="utf-8")
         return p
 
 
@@ -1126,6 +1157,75 @@ def build_parser() -> argparse.ArgumentParser:
         default="gemini-2.5-pro",
         help="Model identifier",
     )
+
+    # 12. secret (in-transit secrets brokered via zero-exposure-secret-gateway)
+    p_secret = subparsers.add_parser(
+        "secret",
+        help="Register non-sensitive secret handle blocks, check receipts, and exec with in-transit secrets",
+    )
+    secret_sub = p_secret.add_subparsers(dest="secret_action")
+
+    p_sec_add = secret_sub.add_parser(
+        "add",
+        help="Register a metadata-only secret handle block (never stores raw secret values)",
+    )
+    p_sec_add.add_argument("--name", dest="canonical_name", default=None, help="Concept block name")
+    p_sec_add.add_argument("--env-var", default="", help="Target env var name (e.g. RAILWAY_TOKEN)")
+    p_sec_add.add_argument("--service", default="", help="Service label (e.g. railway, stripe)")
+    p_sec_add.add_argument("--account", default="", help="Account label (e.g. personal, work)")
+    p_sec_add.add_argument(
+        "--ref",
+        default="",
+        help="Secret URI handle (keychain:..., env:..., railway:..., vercel:..., op://...)",
+    )
+    p_sec_add.add_argument("--project", default="", help="Optional project label")
+    p_sec_add.add_argument("--environment", default="", help="Optional environment label")
+    p_sec_add.add_argument("--description", default="", help="Optional description")
+    p_sec_add.add_argument(
+        "--store-keychain",
+        "--keychain",
+        action="store_true",
+        dest="store_keychain",
+        help="Collect secret via hidden prompt and save to macOS Keychain via security -i",
+    )
+    p_sec_add.add_argument("--keychain-service", default="", help="Explicit Keychain service name")
+    p_sec_add.add_argument("--pinned", action="store_true", help="Pin secret block in context capsules")
+    p_sec_add.add_argument("--no-verify", action="store_true", help="Skip live verification of --ref")
+    p_sec_add.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_sec_list = secret_sub.add_parser("list", help="List registered secret handle blocks")
+    p_sec_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_sec_check = secret_sub.add_parser(
+        "check",
+        help="Verify a secret block's ref resolves and print only its sha256 receipt",
+    )
+    p_sec_check.add_argument("name_or_id", help="Secret block canonical_name or node_id")
+    p_sec_check.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_sec_exec = secret_sub.add_parser(
+        "exec",
+        help="Fetch secret block ref(s) in memory, inject into one child process, and scrub stdout/stderr",
+    )
+    p_sec_exec.add_argument(
+        "--secret",
+        "-s",
+        action="append",
+        default=[],
+        dest="secrets",
+        help="Secret block name or ENV=block_name binding (repeatable)",
+    )
+    p_sec_exec.add_argument(
+        "--bind",
+        "-b",
+        action="append",
+        default=[],
+        dest="binds",
+        help="Direct ENV=secret_ref binding (repeatable)",
+    )
+    p_sec_exec.add_argument("--cwd", default=None, help="Working directory for child command")
+    p_sec_exec.add_argument("--json", action="store_true", help="Emit JSON result")
+    p_sec_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
     return parser
 
@@ -1630,6 +1730,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cited_nodes = turn["cited_nodes"]
                 intent = turn["intent"]
 
+            msg_text = scrub_text(msg_text)
+            answer = scrub_text(answer)
             if json_mode:
                 print(
                     json.dumps(
@@ -1678,6 +1780,100 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Palace: {res['answer']}")
             if res.get("cited_nodes"):
                 print(f"  └─► cited: {', '.join(res['cited_nodes'])}")
+        return 0
+
+    if args.subcommand == "secret":
+        action = getattr(args, "secret_action", None)
+        if action == "add":
+            try:
+                res = register_secret_block(
+                    lake,
+                    canonical_name=args.canonical_name,
+                    env_var=args.env_var,
+                    service=args.service,
+                    account=args.account,
+                    ref=args.ref,
+                    project=args.project,
+                    environment=args.environment,
+                    description=args.description,
+                    store_in_keychain=bool(args.store_keychain),
+                    keychain_service=args.keychain_service,
+                    verify=not bool(args.no_verify),
+                    pinned=bool(args.pinned),
+                )
+            except Exception as exc:
+                print(scrub_text(f"error: {exc}"), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"Registered secret block '{res['canonical_name']}': {res['summary']}")
+            return 0
+
+        if action == "list":
+            rows = list_secret_blocks(lake)
+            if args.json:
+                print(json.dumps({"secrets": rows}, indent=2))
+            else:
+                if not rows:
+                    print("No secret handle blocks registered.")
+                for r in rows:
+                    print(f"- {r['canonical_name']}: {r['env_var']} | ref={r['ref'] or '-'} | fp={r['fingerprint'] or '-'}")
+            return 0
+
+        if action == "check":
+            try:
+                res = check_secret_block(lake, args.name_or_id)
+            except Exception as exc:
+                print(scrub_text(f"error: {exc}"), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                status = "OK" if res.get("ok") else "FAIL"
+                fp = res.get("fingerprint") or res.get("error") or ""
+                print(f"[{status}] {res.get('canonical_name')} ({res.get('env_var') or '-'}) -> {fp}")
+            return 0 if res.get("ok") else 1
+
+        if action == "exec":
+            cmd = list(args.command or [])
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                print("error: missing command after --", file=sys.stderr)
+                return 2
+            direct_bindings: Dict[str, str] = {}
+            for item in args.binds:
+                if "=" not in item:
+                    print(f"error: --bind expects ENV=secret_ref, got {item!r}", file=sys.stderr)
+                    return 2
+                k, v = item.split("=", 1)
+                direct_bindings[k.strip()] = v.strip()
+            try:
+                res = exec_with_secret_blocks(
+                    lake,
+                    cmd,
+                    secret_specs=list(args.secrets),
+                    bindings=direct_bindings,
+                    cwd=args.cwd,
+                )
+            except Exception as exc:
+                print(scrub_text(f"error: {exc}"), file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                if res["stdout"]:
+                    sys.stdout.write(res["stdout"])
+                    if not res["stdout"].endswith("\n"):
+                        sys.stdout.write("\n")
+                if res["stderr"]:
+                    sys.stderr.write(res["stderr"])
+                    if not res["stderr"].endswith("\n"):
+                        sys.stderr.write("\n")
+            return int(res["returncode"])
+
+        parser.parse_args(["secret", "--help"])
         return 0
 
     return 0

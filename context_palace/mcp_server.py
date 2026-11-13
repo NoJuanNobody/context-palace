@@ -19,6 +19,12 @@ from context_palace.models import (
     compute_text_embedding,
 )
 from context_palace.retrieval import DualDirectionRetriever, _coerce_edge, _coerce_node
+from context_palace.secrets import (
+    check_secret_block,
+    register_secret_block,
+    sanitize_secret_node_value,
+    scrub_text,
+)
 
 
 class ContextPalaceMCPServer:
@@ -244,6 +250,39 @@ class ContextPalaceMCPServer:
                             "required": ["message"],
                         },
                     },
+                    {
+                        "name": "context_secret_register",
+                        "description": (
+                            "Register a non-sensitive in-transit secret locator block (env var, service, account, "
+                            "ref URI, sha256 fingerprint). Never accepts raw secret values."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "canonical_name": {"type": ["string", "null"], "description": "Concept node name (e.g. 'railway_token')."},
+                                "env_var": {"type": "string", "description": "Target environment variable name (e.g. 'RAILWAY_TOKEN')."},
+                                "service": {"type": "string", "description": "Service name (e.g. 'railway', 'stripe')."},
+                                "account": {"type": "string", "description": "Account identifier (e.g. 'personal', 'work')."},
+                                "ref": {"type": "string", "description": "Secret URI handle ('keychain:...', 'env:...', 'railway:...', 'vercel:...', 'op://...')."},
+                                "verify": {"type": "boolean", "default": True, "description": "Verify ref in memory and record sha256 fingerprint."},
+                                "pinned": {"type": "boolean", "default": False, "description": "Pin secret handle in capsules."},
+                            },
+                            "required": ["ref"],
+                        },
+                    },
+                    {
+                        "name": "context_secret_check",
+                        "description": (
+                            "Verify a registered secret block resolves in memory and return only its sha256 receipt."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name_or_id": {"type": "string", "description": "Secret block canonical_name or node_id."},
+                            },
+                            "required": ["name_or_id"],
+                        },
+                    },
                 ]
             )
         return tools
@@ -330,10 +369,16 @@ class ContextPalaceMCPServer:
         return sessions
 
     def _invoke_upsert(self, args: Dict[str, Any]) -> ConceptNode:
-        canonical_name = str(args["canonical_name"])
-        category = str(args.get("category", "architecture"))
+        canonical_name = scrub_text(str(args["canonical_name"]))
+        category = str(args.get("category", "architecture")).strip() or "architecture"
         value = str(args["value"])
         summary = str(args.get("summary", ""))
+        if category.lower() == "secret":
+            category = "secret"
+            value, summary = sanitize_secret_node_value(canonical_name, value, summary)
+        else:
+            value = scrub_text(value)
+            summary = scrub_text(summary)
         pinned = bool(args.get("pinned", False))
         source_agent_id = str(args.get("source_agent_id", "mcp_client"))
         confidence = float(args.get("confidence", 0.95))
@@ -372,6 +417,34 @@ class ContextPalaceMCPServer:
             res = fn(**call_kwargs)
             if isinstance(res, tuple):
                 res = res[0]
+            return _coerce_node(res)
+
+        if hasattr(self.lake, "create_concept") and hasattr(self.lake, "update_concept"):
+            existing = self.lake.get_concept(canonical_name, include_tombstoned=True) if hasattr(self.lake, "get_concept") else None
+            prov = str(args.get("provenance_type", "operator_crud"))
+            if existing is not None:
+                res = self.lake.update_concept(
+                    existing.node_id,
+                    value,
+                    summary=summary or None,
+                    confidence=confidence,
+                    source_agent_id=source_agent_id,
+                    provenance_type=prov,
+                    pinned=pinned,
+                    category=category,
+                    canonical_name=canonical_name,
+                )
+            else:
+                res = self.lake.create_concept(
+                    canonical_name=canonical_name,
+                    category=category,
+                    value=value,
+                    summary=summary,
+                    confidence=confidence,
+                    source_agent_id=source_agent_id,
+                    provenance_type=prov,
+                    pinned=pinned,
+                )
             return _coerce_node(res)
 
         now = time.time()
@@ -615,12 +688,31 @@ class ContextPalaceMCPServer:
 
             return {
                 "status": "ok",
-                "message": message,
-                "answer": answer,
+                "message": scrub_text(message),
+                "answer": scrub_text(answer),
                 "intent": intent,
                 "cited_nodes": cited_nodes,
                 "as_of": as_of,
             }
+
+        if name == "context_secret_register":
+            res = register_secret_block(
+                self.lake,
+                canonical_name=args.get("canonical_name"),
+                env_var=str(args.get("env_var", "")),
+                service=str(args.get("service", "")),
+                account=str(args.get("account", "")),
+                ref=str(args.get("ref", "")),
+                store_in_keychain=False,
+                verify=bool(args.get("verify", True)),
+                pinned=bool(args.get("pinned", False)),
+                source_agent_id="mcp_client",
+            )
+            return {"status": "ok", **res}
+
+        if name == "context_secret_check":
+            res = check_secret_block(self.lake, str(args["name_or_id"]))
+            return {"status": "ok" if res.get("ok") else "error", **res}
 
         raise ValueError(f"Unknown MCP tool: {name}")
 
