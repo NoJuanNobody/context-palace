@@ -1744,6 +1744,11 @@ class BlocksScreen(Screen[None]):
         Binding("k", "toggle_theme", "Theme", show=False),
         Binding("shift+f10", "context_menu", "Menu", show=False),
         Binding(".", "context_menu", "Menu", show=False),
+        Binding("right_square_bracket", "cycle_window(1)", "Next window", show=False),
+        Binding("left_square_bracket", "cycle_window(-1)", "Prev window", show=False),
+        Binding("tab", "cycle_window(1)", "Next window", show=False),
+        Binding("shift+tab", "cycle_window(-1)", "Prev window", show=False),
+        Binding("w", "open_windows", "All windows", show=False),
         *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
     ]
 
@@ -1760,6 +1765,7 @@ class BlocksScreen(Screen[None]):
         self.sel_node_id: Optional[str] = None
         self.grabbed: Optional[Any] = None
         self.target_key: Optional[str] = None
+        self.well_offset: int = 0   # index of the first full well in the sliding 3-well viewport over self.wells
         self.kind_filter: Optional[str] = None
         self.sort_by: str = "recent"
         self.suggest_offset: int = 0
@@ -1854,7 +1860,7 @@ class BlocksScreen(Screen[None]):
         """Ask the background cache for the top full wells' session reports (never while dragging)."""
         if not self.is_mounted or self.grabbed is not None or self._mouse_dragging:
             return
-        for wl in self.wells[:3]:
+        for wl in self.visible_wells():
             if wl.used > 0:
                 self._xray_cache.request(wl.agent_id, lambda rep, a=wl.agent_id: self._on_report(a, rep))
 
@@ -1872,7 +1878,7 @@ class BlocksScreen(Screen[None]):
 
         strata: Dict[str, List[Any]] = {}
         loading: set = set()
-        for wl in wells[:3]:
+        for wl in wells:
             layers = self._xray_cache.layers(wl.agent_id)
             if layers is None:
                 if wl.used > 0:
@@ -2002,6 +2008,79 @@ class BlocksScreen(Screen[None]):
     def target_well(self) -> Optional[Any]:
         return next((w for w in self.wells if w.key == self.target_key), None)
 
+    # ------------------------------------------------------------------ window viewport / cycling
+    def _n_full(self) -> int:
+        from context_palace.blocks import full_well_count
+
+        try:
+            return full_well_count(self._win_size()[0])
+        except Exception:
+            return 3
+
+    def _target_index(self) -> Optional[int]:
+        return next((i for i, w in enumerate(self.wells) if w.key == self.target_key), None)
+
+    def _ensure_target_visible(self) -> None:
+        """Slide the full-well viewport so the targeted window is a full well (not during a mouse drag)."""
+        from context_palace.blocks import well_viewport
+
+        idx = None if self._mouse_dragging else self._target_index()
+        before = self.well_offset
+        self.well_offset = well_viewport(len(self.wells), self._n_full(), self.well_offset, idx)
+        if self.well_offset != before:
+            self.call_after_refresh(self._request_strata)  # newly visible wells need their strata
+
+    def visible_wells(self) -> List[Any]:
+        """The wells currently drawn full-size (the viewport over `self.wells`)."""
+        from context_palace.blocks import well_viewport
+
+        n = self._n_full()
+        off = well_viewport(len(self.wells), n, self.well_offset, None)
+        return self.wells[off:off + n]
+
+    def pager_text(self) -> str:
+        total = len(self.wells)
+        if not total:
+            return "[m] refresh models"
+        from context_palace.blocks import well_viewport
+
+        n = self._n_full()
+        off = well_viewport(total, n, self.well_offset, None)
+        lo, hi = off + 1, min(total, off + n)
+        return f"windows {lo}\u2013{hi} of {total} \u00b7 [ ] cycle \u00b7 w all"
+
+    def set_target(self, agent_id: str) -> bool:
+        """Target a window (viewport follows). Returns False if it no longer exists."""
+        wl = next((w for w in self.wells if w.agent_id == agent_id), None)
+        if wl is None:
+            return False
+        self.target_key = wl.key
+        self.tui.selected_agent_id = wl.agent_id
+        self.render_all()
+        self._request_strata()
+        return True
+
+    def action_cycle_window(self, step: int) -> None:
+        """`]` / `[` / tab / shift+tab: target the next / previous context window, wrapping."""
+        if not self.wells or self.query_one(ContextMenu).is_open:
+            return
+        i = self._target_index()
+        i = 0 if i is None else (i + int(step)) % len(self.wells)
+        self.set_target(self.wells[i].agent_id)
+
+    def action_open_windows(self) -> None:
+        from context_palace.windows_overview_screen import WindowsOverviewScreen
+
+        if self.query_one(ContextMenu).is_open:
+            return
+        if self.grabbed is not None:
+            self.tui.status_message = "Drop or cancel the grab first ([ ] still cycles the target window)"
+            self.render_all()
+            return
+        self._hide_peek()
+        self._hide_tip()
+        self.app.push_screen(WindowsOverviewScreen(self.tui, self), lambda _: self.render_all())
+
     # ------------------------------------------------------------------ render
     def render_all(self) -> None:
         from context_palace.blocks import (
@@ -2017,6 +2096,7 @@ class BlocksScreen(Screen[None]):
         self._sync_theme()
         th = get_theme(self.theme_name)
         self._relayout()
+        self._ensure_target_visible()
         lw, lh = self._lake_size()
         self.query_one("#blocks-lake", Static).update(
             render_lake(
@@ -2040,13 +2120,13 @@ class BlocksScreen(Screen[None]):
         ww, wh = self._win_size()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
         by_name = {b.name: b for b in all_blocks}
-        strata, strata_loading = self._strata_for(self.wells)
+        strata, strata_loading = self._strata_for(self.visible_wells())
         if wh >= 22 and all_blocks:
             wells_txt = render_wells(
                 self.wells, by_name, ww, max(12, wh - 3),
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
-                strata=strata, strata_loading=strata_loading,
+                strata=strata, strata_loading=strata_loading, offset=self.well_offset,
             )
             suggested = suggest_blocks_for_well(all_blocks, self.target_well(), cycle_offset=self.suggest_offset, limit=3)
             next_txt = render_next_strip(
@@ -2058,9 +2138,10 @@ class BlocksScreen(Screen[None]):
                 self.wells, by_name, ww, wh,
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
-                strata=strata, strata_loading=strata_loading,
+                strata=strata, strata_loading=strata_loading, offset=self.well_offset,
             )
         self.query_one("#blocks-windows", Static).update(win_renderable)
+        self.query_one("#blocks-win-pane").border_subtitle = self.pager_text()
         insp = self.query_one("#blocks-inspector")
         if self.grabbed is not None:
             insp.border_title = "DROP PREVIEW"
@@ -2237,10 +2318,11 @@ class BlocksScreen(Screen[None]):
 
     def _footer(self, th: Any) -> Text:
         keys = (
-            [("1-9", "Target"), ("←→", "Cycle"), ("⏎", "Drop"), ("s", "Drop summary"), ("esc", "Cancel")]
+            [("1-9", "Target"), ("←→ [ ]", "Cycle"), ("⏎", "Drop"), ("s", "Drop summary"), ("esc", "Cancel")]
             if self.grabbed is not None
             else [
                 ("space", "Grab"), ("⏎", "Open"), ("s", "Summary"), ("i", "Inject"), ("1-9", "Target"),
+                ("[ ]", "Cycle"), ("w", "Windows"),
                 ("p", "Pin"), ("v", "X-Ray"), ("z", "Compact"), ("Z", "Undo"), ("n", "Next"), ("f", "Filter"),
                 ("o", "Sort"), ("t", "Time"), ("m", "Models"), ("k", "Theme"), ("b", "Palace"),
             ]

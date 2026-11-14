@@ -154,6 +154,7 @@ class Well:
     label: str = ""
     location: str = ""
     model_label: str = ""
+    updated_at: float = 0.0
 
     @property
     def pct(self) -> float:
@@ -243,12 +244,15 @@ def layout_wall(blocks: Sequence[Block], width: int) -> List[List[Placed]]:
 
 
 def build_wells(sessions: Iterable[Any]) -> List[Well]:
-    """Live agent windows → wells, keyed 1..9 in a stable order (highest utilisation first)."""
+    """Live agent windows → wells, keyed 1..N in a stable order (highest utilisation first).
+
+    Every window gets a key. Keys 1-9 are also number-key shortcuts; the rest are reached by cycling (`[` `]`).
+    """
     from context_palace.window_identity import describe_window
 
     ss = sorted(sessions, key=lambda s: (-(s.used_tokens / s.max_context_tokens if s.max_context_tokens else 0), s.agent_id))
     wells: List[Well] = []
-    for i, s in enumerate(ss[:9], start=1):
+    for i, s in enumerate(ss, start=1):
         meta = s.metadata if isinstance(getattr(s, "metadata", None), dict) else {}
         desc = describe_window(s)
         wells.append(
@@ -263,6 +267,7 @@ def build_wells(sessions: Iterable[Any]) -> List[Well]:
                 label=desc["name"],
                 location=desc["compact_location"],
                 model_label=desc["model_label"],
+                updated_at=float(getattr(s, "updated_at", 0.0) or 0.0),
             )
         )
     return wells
@@ -511,6 +516,25 @@ def _well_subtitle(wl: Well, max_len: int) -> str:
     return full[:max_len]
 
 
+def full_well_count(width: int, max_wells: int = 3) -> int:
+    """How many full wells fit side by side in a pane `width` cells wide."""
+    return max(1, min(max_wells, width // WELL_MIN_W))
+
+
+def well_viewport(n_wells: int, n_full: int, offset: int, target_index: Optional[int]) -> int:
+    """Slide the full-well viewport so `target_index` is inside it; otherwise keep (and clamp) `offset`."""
+    if n_wells <= 0:
+        return 0
+    top = max(0, n_wells - n_full)
+    offset = max(0, min(offset, top))
+    if target_index is not None and 0 <= target_index < n_wells:
+        if target_index < offset:
+            offset = target_index
+        elif target_index >= offset + n_full:
+            offset = target_index - n_full + 1
+    return max(0, min(offset, top))
+
+
 def render_wells(
     wells: Sequence[Well],
     blocks_by_name: Dict[str, Block],
@@ -526,23 +550,25 @@ def render_wells(
     max_wells: int = 3,
     strata: Optional[Dict[str, Sequence[StratumSeg]]] = None,
     strata_loading: Optional[Set[str]] = None,
+    offset: int = 0,
 ) -> Text:
-    """Top wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
+    """Wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
     warn = WARN[mode]
     g = CellGrid(width, height, Style(color=ink, bgcolor=bg))
     if not wells:
         g.put(1, 1, "(no live agent windows — launch `agy` or `claude`, then [m] refresh)", _st(ink45, bg))
         return g.to_text()
     # Narrow panes show fewer full wells (>= WELL_MIN_W cells each); the rest become compact rows.
-    n_full = max(1, min(max_wells, width // WELL_MIN_W))
-    shown = list(wells[:n_full])
-    rest = list(wells[n_full:])
+    n_full = full_well_count(width, max_wells)
+    offset = well_viewport(len(wells), n_full, offset, None)
+    shown = list(wells[offset:offset + n_full])
+    rest = list(wells[:offset]) + list(wells[offset + n_full:])   # outside the viewport -> compact rows
     # Keep the full wells + footer on screen first; compact rows only get what is left over.
     avail = height - (3 + MIN_WELL_H + 3) - 1   # rows left for compact rows after the separator
     hidden = 0
     if len(rest) > avail:
         keep = max(0, avail - 1)
-        hidden = len(wells) - len(shown) - keep
+        hidden = len(rest) - keep
         rest = rest[:keep]
         if avail <= 0:
             rest, hidden = [], 0
@@ -555,7 +581,8 @@ def render_wells(
         meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
         key_st = _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta)
         g.put(wx, 0, f"[{wl.key}]", key_st)
-        g.put(wx + 4, 0, (wl.label or wl.agent_id)[: ww - 6], _st(ink, bg, True, meta))
+        kw = len(wl.key) + 2
+        g.put(wx + kw + 1, 0, (wl.label or wl.agent_id)[: max(1, ww - kw - 3)], _st(ink, bg, True, meta))
         g.put(wx, 1, _well_subtitle(wl, max(4, ww - 2)), _st(ink45, bg, meta=meta))
         col = ink if is_t else (warn if wl.hot else ink45)
         top_y, inner_w, inner_h = 3, ww - 3, well_h - 2
@@ -655,16 +682,17 @@ def render_wells(
             meta = _click_meta("click_well", wl.agent_id, well=wl.agent_id)
             is_t = target_key == wl.key
             g.put(0, yy, f"[{wl.key}]", _st(bg, ink, True, meta) if is_t else _st(ink, bg, True, meta))
+            nx = len(wl.key) + 3   # name column starts after "[k] " (one cell wider for 2-digit keys)
             wname = wl.label or wl.agent_id
             wsub = _well_subtitle(wl, 16)
             if wide:
-                g.put(4, yy, f"{wname[:20]:<21}{wsub[:16]:<17}", _st(ink, bg, meta=meta))
+                g.put(nx, yy, f"{wname[:20]:<21}{wsub[:16]:<17}"[: 42 - nx - 1], _st(ink, bg, meta=meta))
                 bar_x, bar_w = 42, max(4, min(18, width - 61))
             else:  # no model column: name + bar + pct, all inside `width`
                 bar_w = 6
-                name_w = max(4, width - 4 - 1 - bar_w - 1 - 4)
-                g.put(4, yy, wname[:name_w], _st(ink, bg, meta=meta))
-                bar_x = 4 + name_w + 1
+                name_w = max(4, width - nx - 1 - bar_w - 1 - 4)
+                g.put(nx, yy, wname[:name_w], _st(ink, bg, meta=meta))
+                bar_x = nx + name_w + 1
             filled = round(bar_w * min(1.0, wl.pct))
             g.put(bar_x, yy, "━" * filled, _st(warn if wl.hot else ink, bg, meta=meta))
             g.put(bar_x + filled, yy, "━" * (bar_w - filled), _st(ink16, bg, meta=meta))
@@ -672,7 +700,7 @@ def render_wells(
             if wl.hot and wide:
                 g.put(bar_x + bar_w + 6, yy, " COMPACT NOW ", _st(bg, ink, True, meta))
         if hidden:
-            g.put(0, height - 1, f"+{hidden} more windows (keys 1-9 still target them)", _st(ink45, bg))
+            g.put(0, height - 1, f"+{hidden} more windows ([ ] cycle · w lists all)", _st(ink45, bg))
     return g.to_text()
 
 
