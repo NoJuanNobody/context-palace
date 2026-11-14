@@ -27,6 +27,7 @@ from textual.widgets import Button, Input, Label, Static
 
 from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, PeekCard
 from context_palace.context_menu import CONTEXT_MENU_CSS, ContextMenu
+from context_palace.compaction_banner import COMPACTION_BANNER_CSS, CompactionBanner
 from context_palace.summarizer import (
     clean_sentence_preview,
     explain_concept_node,
@@ -1709,7 +1710,7 @@ class BlocksScreen(Screen[None]):
     Mouse: click a brick to select it (click again to open), drag it onto a well to drop.
     """
 
-    DEFAULT_CSS = BLOCKS_CSS + CONTEXT_MENU_CSS
+    DEFAULT_CSS = BLOCKS_CSS + CONTEXT_MENU_CSS + COMPACTION_BANNER_CSS
     ALLOW_SELECT = False
     AUTO_FOCUS = ""  # nothing focused: arrows/enter always reach the screen bindings
 
@@ -1732,7 +1733,7 @@ class BlocksScreen(Screen[None]):
         Binding("n", "cycle_suggested", "Next", show=False),
         Binding("m", "models", "Models", show=False),
         Binding("t", "time_travel", "Time-Travel", show=False),
-        Binding("u", "update_selected", "Update", show=False),
+        Binding("u", "undo_or_update", "Update", show=False),
         Binding("g", "open_graph", "Graph", show=False),
         Binding("l", "open_list_all", "List All", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
@@ -1766,6 +1767,7 @@ class BlocksScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="blocks-window"):
             yield Static(id="blocks-header")
+            yield CompactionBanner(id="blocks-banner")
             with Horizontal(id="blocks-body"):
                 with VerticalScroll(classes="bpane", id="blocks-lake-pane"):
                     yield Static(id="blocks-lake")
@@ -2379,6 +2381,34 @@ class BlocksScreen(Screen[None]):
             _submit,
         )
 
+    _banner_agent_id: Optional[str] = None
+
+    def _show_banner(self, res: Dict[str, Any], agent_id: str) -> None:
+        self._banner_agent_id = agent_id
+        self.query_one("#blocks-banner", CompactionBanner).show_result(res, agent_id)
+
+    def _hide_banner(self) -> None:
+        self._banner_agent_id = None
+        try:
+            self.query_one("#blocks-banner", CompactionBanner).hide()
+        except NoMatches:
+            pass
+
+    def on_unmount(self) -> None:
+        try:
+            self.query_one("#blocks-banner", CompactionBanner).stop()
+        except NoMatches:
+            pass
+
+    def action_undo_or_update(self) -> None:
+        banner = self.query_one("#blocks-banner", CompactionBanner)
+        if banner.active and self._banner_agent_id:
+            agent_id = self._banner_agent_id
+            self._hide_banner()
+            self._compaction("undo_compaction", agent_id=agent_id)
+        else:
+            self.action_update_selected()
+
     def action_update_selected(self) -> None:
         b = self.selected_block()
         if b is None:
@@ -2417,20 +2447,24 @@ class BlocksScreen(Screen[None]):
     def action_undo_compact(self) -> None:
         self._compaction("undo_compaction")
 
-    def _compaction(self, op: str) -> None:
-        well = self.target_well()
-        if well is None:
-            self.tui.status_message = "Pick a target window first (1-9 / arrows)"
-            self.render_all()
-            return
+    def _compaction(self, op: str, agent_id: Optional[str] = None) -> None:
+        if agent_id is None:
+            well = self.target_well()
+            if well is None:
+                self.tui.status_message = "Pick a target window first (1-9 / arrows)"
+                self.render_all()
+                return
+            agent_id = well.agent_id
         try:
-            res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": well.agent_id})
+            res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": agent_id})
             if op == "compact_window":
                 self.sel_node_id = None
                 msg = (f"Fused {res['fused_count']} blocks -> {res['capsule']} "
                        f"(~{res['tokens_before']} -> ~{res['tokens_after']} tok) [Z] undo")
+                self._show_banner(res, agent_id)
             else:
-                msg = f"Undid compaction in {well.agent_id}: ~{res['tokens_before']} -> ~{res['tokens_after']} tok"
+                self._hide_banner()
+                msg = f"Undid compaction in {agent_id}: ~{res['tokens_before']} -> ~{res['tokens_after']} tok"
             self.notify(msg, timeout=6)
         except Exception as exc:
             self.tui.status_message = f"Compaction: {exc}"
