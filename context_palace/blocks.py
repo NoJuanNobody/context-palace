@@ -396,6 +396,25 @@ def _blend(c1: str, c2: str, t: float) -> str:
     return "#" + "".join(f"{round(a[i] + (b[i] - a[i]) * t):02x}" for i in range(3))
 
 
+LAKE_GUTTER = 10
+
+
+def lake_geometry(courses: Sequence[Sequence[Placed]], height: int) -> Tuple[int, int]:
+    """(canvas height, top row of the first course); a short wall sits on the floor."""
+    rows_needed = 3 * len(courses)
+    h = max(height, rows_needed)
+    return h, max(0, h - rows_needed)
+
+
+def brick_rect(courses: Sequence[Sequence[Placed]], ci: int, bi: int, height: int) -> Any:
+    """Lake-widget-relative `Region` of brick (ci, bi): the 2 rows `draw_brick` paints."""
+    from textual.geometry import Region
+
+    _, top = lake_geometry(courses, height)
+    p = courses[ci][bi]
+    return Region(LAKE_GUTTER + p.x, top + ci * 3, p.w, 2)
+
+
 def render_lake(
     courses: Sequence[Sequence[Placed]],
     width: int,
@@ -411,11 +430,9 @@ def render_lake(
 ) -> Text:
     """The wall: newest course on top, bedrock at the bottom; sits on the floor when it is short."""
     now = time.time() if now is None else now
-    gutter = 10
-    rows_needed = 3 * len(courses)
-    h = max(height, rows_needed)
+    gutter = LAKE_GUTTER
+    h, top = lake_geometry(courses, height)
     g = CellGrid(width, h, Style(color=ink, bgcolor=bg))
-    top = max(0, h - rows_needed)
     if not courses:
         g.put(2, max(0, h // 2), "(lake is empty — run `context-palace scan-agents --ingest` or [c] Create)", _st(ink45, bg))
         return g.to_text()

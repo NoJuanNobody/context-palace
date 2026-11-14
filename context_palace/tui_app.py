@@ -25,6 +25,7 @@ from textual.screen import ModalScreen, Screen
 from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
+from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, PeekCard
 from context_palace.summarizer import (
     clean_sentence_preview,
     explain_concept_node,
@@ -1693,6 +1694,8 @@ BlocksScreen.theme-light #blocks-footer {{
 }}
 """
 
+BLOCKS_CSS += BLOCKS_OVERLAY_CSS
+
 BLOCK_CONTESTED_SECONDS = 24 * 3600  # a ConflictResolutionEvent marks a block contested for a day
 
 
@@ -1707,6 +1710,7 @@ class BlocksScreen(Screen[None]):
 
     DEFAULT_CSS = BLOCKS_CSS
     ALLOW_SELECT = False
+    AUTO_FOCUS = ""  # nothing focused: arrows/enter always reach the screen bindings
 
     BINDINGS = [
         Binding("escape", "back", "Back", show=False),
@@ -1752,6 +1756,7 @@ class BlocksScreen(Screen[None]):
         self.suggest_offset: int = 0
         self._mouse_block: Optional[Tuple[int, int]] = None
         self._mouse_dragging = False
+        self._peek_enabled = True
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -1764,6 +1769,7 @@ class BlocksScreen(Screen[None]):
                     yield Static(id="blocks-windows")
             yield Static(id="blocks-inspector")
             yield Static(id="blocks-footer")
+        yield PeekCard(id="blocks-peek")
 
     def on_mount(self) -> None:
         self._sync_theme()
@@ -1777,6 +1783,7 @@ class BlocksScreen(Screen[None]):
         # Bricks carry @click actions; keep Textual from restyling them as underlined links.
         for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-inspector", "#blocks-footer"):
             self.query_one(wid).auto_links = False
+        self.watch(self.query_one("#blocks-lake-pane"), "scroll_y", lambda *_: self._sync_peek())
         self.reload()
         self.call_after_refresh(self.render_all)
         if self.refresh_seconds and self.refresh_seconds > 0:
@@ -1968,6 +1975,47 @@ class BlocksScreen(Screen[None]):
         self.query_one("#blocks-header", Static).update(self._header(th))
         insp.update(self._inspector(th))
         self.query_one("#blocks-footer", Static).update(self._footer(th))
+        self._sync_peek()
+
+    # ------------------------------------------------------------------ peek card
+    def _hide_peek(self) -> None:
+        try:
+            self.query_one(PeekCard).hide()
+        except NoMatches:
+            pass
+
+    def _sync_peek(self) -> None:
+        """Show/anchor the floating peek card for the selected brick (or hide it)."""
+        if not self.is_mounted:
+            return
+        if self.grabbed is not None or self._mouse_dragging or not self._peek_enabled:
+            self._hide_peek()
+            return
+        self.call_after_refresh(self._place_peek)
+
+    def _place_peek(self) -> None:
+        from context_palace.blocks import brick_rect
+        from context_palace.inspector import inspector_from_block
+
+        b = self.selected_block()
+        if b is None or self.grabbed is not None or self._mouse_dragging or not self._peek_enabled:
+            self._hide_peek()
+            return
+        ci, bi = self.sel
+        pane = self.query_one("#blocks-lake-pane")
+        area = pane.content_region
+        # Derived from the pane's live scroll offset (the Static's cached region lags a scroll by a frame).
+        anchor = brick_rect(self.courses, ci, bi, self._lake_size()[1]).translate(
+            (area.x - int(pane.scroll_x), area.y - int(pane.scroll_y))
+        )
+        if not (area.x <= anchor.x and anchor.right <= area.right and area.y <= anchor.y and anchor.bottom <= area.bottom):
+            self._hide_peek()
+            return
+        self.query_one(PeekCard).show_for(
+            inspector_from_block(b, self._block_meta.get(b.node_id)), anchor, self.theme_name,
+            (self.app.size.width, self.app.size.height),
+            origin=(self.styles.padding.left, self.styles.padding.top),
+        )
 
     def _header(self, th: Any) -> Any:
         import time as _time
@@ -2129,6 +2177,7 @@ class BlocksScreen(Screen[None]):
                 self.render_all()
             return
         self.sel = neighbor(self.courses, self.sel, direction)
+        self._peek_enabled = True
         b = self.selected_block()
         self.sel_node_id = b.node_id if b else None
         self.render_all()
@@ -2203,6 +2252,7 @@ class BlocksScreen(Screen[None]):
         b = self.selected_block()
         if b is None:
             return
+        self._hide_peek()
 
         def _done(result: Optional[str]) -> None:
             if result == "inject":
@@ -2400,6 +2450,10 @@ class BlocksScreen(Screen[None]):
         self.render_all()
 
     def action_back(self) -> None:
+        if self.grabbed is None and self.query_one(PeekCard).display:
+            self._peek_enabled = False
+            self._hide_peek()
+            return
         if self.grabbed is not None:
             self.grabbed = None
             self.render_all()
@@ -2422,6 +2476,7 @@ class BlocksScreen(Screen[None]):
             self.action_open()
             return
         self.sel = (ci, bi)
+        self._peek_enabled = True
         b = self.selected_block()
         self.sel_node_id = b.node_id if b else None
         self.render_all()
