@@ -102,3 +102,82 @@ def test_pilot_z_compacts_target_window_and_capital_z_undoes(demo: dict) -> None
     assert len(seen["after"]) == 1 and seen["after"][0].startswith("capsule_")
     assert seen["undo"]["capsule"] == seen["after"][0]
     assert seen["restored"] == [c, b, a]
+
+
+def test_banner_shows_after_z_and_u_undoes_and_hides(demo: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from context_palace.compaction_banner import CompactionBanner
+
+    monkeypatch.setattr(CompactionBanner, "BANNER_SECONDS", 12)
+    tui = demo["tui"]
+    a, b, c = _unpinned(tui, 3)
+    _inject(tui, a, b, c)
+    seen: dict = {}
+
+    async def go() -> None:
+        app = ContextPalaceApp(tui, refresh_seconds=0, theme_mode="dark")
+        async with app.run_test(size=(200, 52)) as pilot:
+            await pilot.pause()
+            await pilot.press("b")
+            await pilot.pause()
+            screen = app.screen
+            banner = screen.query_one("#blocks-banner", CompactionBanner)
+            seen["before"] = banner.display
+            screen.target_key = next(w for w in screen.wells if w.agent_id == AGENT).key
+            await pilot.press("z")
+            await pilot.pause()
+            seen["shown"] = banner.display
+            seen["text"] = str(banner.render())
+            await pilot.press("u")
+            await pilot.pause()
+            seen["hidden"] = banner.display
+            seen["restored"] = _injected(tui)
+
+    asyncio.run(go())
+    assert seen["before"] is False and seen["shown"] is True
+    assert "Compacted 3 blocks" in seen["text"] and "[u] undo (12s)" in seen["text"]
+    assert seen["hidden"] is False and seen["restored"] == [c, b, a]
+
+
+def test_banner_auto_hides(demo: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    from context_palace.compaction_banner import CompactionBanner
+
+    monkeypatch.setattr(CompactionBanner, "BANNER_SECONDS", 0.3)
+    tui = demo["tui"]
+    _inject(tui, *_unpinned(tui, 3))
+    seen: dict = {}
+
+    async def go() -> None:
+        app = ContextPalaceApp(tui, refresh_seconds=0, theme_mode="dark")
+        async with app.run_test(size=(200, 52)) as pilot:
+            await pilot.pause()
+            await pilot.press("b")
+            await pilot.pause()
+            screen = app.screen
+            banner = screen.query_one("#blocks-banner", CompactionBanner)
+            screen.target_key = next(w for w in screen.wells if w.agent_id == AGENT).key
+            await pilot.press("z")
+            await pilot.pause()
+            seen["shown"] = banner.display
+            await pilot.pause(0.8)
+            seen["hidden"] = banner.display
+
+    asyncio.run(go())
+    assert seen["shown"] is True and seen["hidden"] is False
+
+
+def test_u_without_banner_calls_update_action(demo: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    tui = demo["tui"]
+    called: list = []
+    monkeypatch.setattr(BlocksScreen, "action_update_selected", lambda self: called.append(1))
+
+    async def go() -> None:
+        app = ContextPalaceApp(tui, refresh_seconds=0, theme_mode="dark")
+        async with app.run_test(size=(200, 52)) as pilot:
+            await pilot.pause()
+            await pilot.press("b")
+            await pilot.pause()
+            await pilot.press("u")
+            await pilot.pause()
+
+    asyncio.run(go())
+    assert called == [1]
