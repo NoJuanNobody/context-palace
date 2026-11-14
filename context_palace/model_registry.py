@@ -14,7 +14,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from context_palace.models import AgentSession, ModelWindowSpec, estimate_tokens
+from context_palace.models import (
+    AgentSession,
+    ModelWindowSpec,
+    estimate_tokens,
+    preserve_session_metadata,
+)
 
 
 BUILTIN_MODEL_SPECS: Dict[str, ModelWindowSpec] = {
@@ -903,15 +908,12 @@ def sync_live_agent_sessions(
             if hasattr(lake, "delete_agent_session"):
                 lake.delete_agent_session(old_s.agent_id)
 
-    # Upsert open sessions while preserving drag-and-drop injected_concepts metadata
+    # Upsert open sessions while preserving drag-and-drop and pending capsule metadata
     result: List[AgentSession] = []
     for s in live_sessions:
         prev = existing_by_id.get(s.agent_id)
-        if prev and isinstance(prev.metadata, dict):
-            # Blocks-view state lives in session metadata; a live re-sync must not drop it.
-            for key in ("injected_concepts", "injected_fidelity", "injection_auto_pinned", "compaction_undo"):
-                if prev.metadata.get(key):
-                    s.metadata[key] = prev.metadata[key]
+        if prev is not None:
+            preserve_session_metadata(s, prev)
         enrich_session_metadata(s)
         if hasattr(lake, "upsert_agent_session"):
             lake.upsert_agent_session(s)

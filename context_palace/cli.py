@@ -1075,6 +1075,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_inject.add_argument("--agent-id", required=True, help="Target agent ID")
     p_inject.add_argument("--query", default="", help="Reactive query or current task focus")
     p_inject.add_argument("--output", default=None, help="Optional sidecar file path to write capsule")
+    p_inject.add_argument(
+        "--queue",
+        action="store_true",
+        help="Write the canonical agent sidecar and queue hook injection for the next turn",
+    )
+
+    # 5b. compact
+    p_compact = subparsers.add_parser(
+        "compact",
+        help="Fuse window blocks / build compact capsule and queue live hook delivery for an agent",
+    )
+    p_compact.add_argument("--agent-id", required=True, help="Target agent ID")
+    p_compact.add_argument("--query", default="context compaction", help="Focus query if no fusible blocks exist")
+    p_compact.add_argument("--output", default=None, help="Optional sidecar path override")
 
     # 6. time-travel
     p_tt = subparsers.add_parser(
@@ -1085,13 +1099,17 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. mcp
     subparsers.add_parser("mcp", help="Run stdio JSON-RPC MCP server loop")
 
-    # 8. agy-hook
+    # 8. agy-hook / claude-hook
     subparsers.add_parser(
         "agy-hook",
         help="Handle Antigravity SessionStart/PreInvocation/PostInvocation lifecycle hook stdin JSON",
     )
+    subparsers.add_parser(
+        "claude-hook",
+        help="Handle Claude Code SessionStart/UserPromptSubmit/PreCompact/Stop hook stdin JSON",
+    )
 
-    # 9. install-agy-mod
+    # 9. install-agy-mod / install-claude-mod
     p_mod = subparsers.add_parser(
         "install-agy-mod",
         help="Install Context Palace as an Antigravity Plugin Mod (MCP + Hooks + /context-palace Skill + Rules)",
@@ -1100,6 +1118,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-root",
         default=str(Path("~/.gemini/config").expanduser()),
         help="Target Antigravity config directory (default: ~/.gemini/config)",
+    )
+    p_claude_mod = subparsers.add_parser(
+        "install-claude-mod",
+        help="Install Context Palace lifecycle hooks into Claude Code settings.json",
+    )
+    p_claude_mod.add_argument(
+        "--settings-path",
+        default=str(Path("~/.claude/settings.json").expanduser()),
+        help="Target Claude Code settings.json file (default: ~/.claude/settings.json)",
     )
 
     # 10. list-all (alias ls)
@@ -1431,15 +1458,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
     if sub == "inject":
-        session_obj = lake.get_agent_session(args.agent_id) if hasattr(lake, "get_agent_session") else None
-        if session_obj is None:
-            session_obj = AgentSession(
-                agent_id=args.agent_id,
-                harness_type="antigravity",
-                model_id="gemini-4-argon",
-                max_context_tokens=1_000_000,
-                used_tokens=50_000,
-            )
+        from context_palace.retrieval import default_capsule_sidecar_path, queue_session_capsule_inject
+
+        existing_sess = lake.get_agent_session(args.agent_id) if hasattr(lake, "get_agent_session") else None
+        session_obj = existing_sess or AgentSession(
+            agent_id=args.agent_id,
+            harness_type="antigravity",
+            model_id="gemini-4-argon",
+            max_context_tokens=1_000_000,
+            used_tokens=50_000,
+        )
         capsule = _call_compatible(
             retriever.build_context_capsule,
             session=session_obj,
@@ -1447,13 +1475,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             agent_id=args.agent_id,
             query=args.query,
         )
-        if args.output and hasattr(retriever, "inject_into_sidecar"):
-            retriever.inject_into_sidecar(capsule, args.output)
+        output_path = args.output or (default_capsule_sidecar_path(args.agent_id) if getattr(args, "queue", False) else None)
+        if output_path and hasattr(retriever, "inject_into_sidecar"):
+            retriever.inject_into_sidecar(capsule, output_path)
+            queued = queue_session_capsule_inject(
+                lake,
+                args.agent_id,
+                markdown_payload=capsule.markdown_payload,
+                capsule_tokens=capsule.capsule_tokens,
+                sidecar_path=str(output_path),
+                reason="cli_inject",
+                query=args.query,
+            )
             print(
                 json.dumps(
                     {
                         "status": "ok",
-                        "output_path": str(args.output),
+                        "output_path": str(output_path),
+                        "queued": queued,
                         "capsule": capsule.to_dict(),
                     },
                     indent=2,
@@ -1461,6 +1500,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         else:
             print(capsule.markdown_payload)
+        return 0
+
+    if sub == "compact":
+        payload_c: Dict[str, Any] = {"agent_id": args.agent_id, "query": args.query}
+        if args.output:
+            payload_c["sidecar_path"] = args.output
+        res = tui.execute_key_action("compact", payload_c)
+        print(json.dumps(res, indent=2))
         return 0
 
     if sub == "time-travel":
@@ -1495,16 +1542,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.flush()
         return 0
 
-    if sub == "agy-hook":
-        from context_palace.agy_hook import handle_agy_hook_payload
+    if sub in ("agy-hook", "claude-hook"):
+        from context_palace.agy_hook import handle_agy_hook_payload, handle_claude_hook_payload
 
+        handler = handle_agy_hook_payload if sub == "agy-hook" else handle_claude_hook_payload
         raw_stdin = sys.stdin.read().strip()
         if not raw_stdin:
             sys.stdout.write("{}\n")
             return 0
         try:
             payload = json.loads(raw_stdin)
-            resp = handle_agy_hook_payload(payload, db_path=db_path) if isinstance(payload, dict) else {}
+            resp = handler(payload, db_path=db_path) if isinstance(payload, dict) else {}
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
             return 0
@@ -1512,6 +1560,69 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write("{}\n")
             sys.stdout.flush()
             return 0
+
+    if sub == "install-claude-mod":
+        settings_path = Path(args.settings_path).expanduser()
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_cfg: Dict[str, Any] = {}
+        if settings_path.exists():
+            try:
+                existing_cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing_cfg = {}
+        if not isinstance(existing_cfg, dict):
+            existing_cfg = {}
+        hooks_cfg = existing_cfg.get("hooks")
+        if not isinstance(hooks_cfg, dict):
+            hooks_cfg = {}
+            existing_cfg["hooks"] = hooks_cfg
+
+        claude_hook_cmd = (
+            "/opt/homebrew/bin/context-palace claude-hook"
+            if os.path.exists("/opt/homebrew/bin/context-palace")
+            else f"{sys.executable} -m context_palace.cli claude-hook"
+        )
+        hook_events = ["SessionStart", "UserPromptSubmit", "PreCompact", "Stop"]
+        for ev in hook_events:
+            entries = hooks_cfg.get(ev)
+            if not isinstance(entries, list):
+                entries = []
+            already = False
+            for grp in entries:
+                if not isinstance(grp, dict):
+                    continue
+                for item in grp.get("hooks") or []:
+                    if isinstance(item, dict) and "context-palace" in str(item.get("command") or "") and "claude-hook" in str(item.get("command") or ""):
+                        item["command"] = claude_hook_cmd
+                        item.setdefault("timeout", 5)
+                        already = True
+            if not already:
+                entries.append(
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": claude_hook_cmd,
+                                "timeout": 5,
+                            }
+                        ]
+                    }
+                )
+            hooks_cfg[ev] = entries
+
+        settings_path.write_text(json.dumps(existing_cfg, indent=2) + "\n", encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "settings_path": str(settings_path),
+                    "command": claude_hook_cmd,
+                    "hooks_installed": hook_events,
+                },
+                indent=2,
+            )
+        )
+        return 0
 
     if sub == "install-agy-mod":
         cfg_root = Path(args.config_root).expanduser()

@@ -5,7 +5,7 @@ one glyph, one fg, one bg per cell. The grid is then emitted as a FigCraft docum
 (bg runs -> rectangles, box borders -> stroked rects, glyph runs -> Menlo text) so each
 mock is something Textual can actually render.
 
-    python designs/gen_v3_tui_blocks.py   # writes designs/context_palace_v3_tui_blocks.figcraft
+    python designs/v3/gen_v3_tui_blocks.py   # writes designs/v3/context_palace_v3_tui_blocks.figcraft
 """
 import json
 import math

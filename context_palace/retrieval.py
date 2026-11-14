@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+import hashlib
+import os
 import re
+import time
 
 from context_palace.models import (
     AgentSession,
@@ -26,6 +29,77 @@ from context_palace.secrets import (
 
 CAPSULE_START_MARKER = "<!-- CONTEXT_PALACE_CAPSULE_START -->"
 CAPSULE_END_MARKER = "<!-- CONTEXT_PALACE_CAPSULE_END -->"
+
+
+def default_capsule_dir() -> Path:
+    """Return the canonical directory for per-agent Context Capsule sidecars."""
+    override = os.environ.get("CONTEXT_PALACE_CAPSULE_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path("~/.context_palace/capsules").expanduser()
+
+
+def default_capsule_sidecar_path(agent_id: str) -> str:
+    """Return the canonical sidecar Markdown path for `agent_id`."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (agent_id or "default_agent").strip()).strip("._-") or "default_agent"
+    return str(default_capsule_dir() / f"{safe}.md")
+
+
+def extract_sidecar_capsule_block(target_path: str | Path) -> Optional[str]:
+    """Return the `CONTEXT_PALACE_CAPSULE_START..END` block from `target_path`, or None if absent."""
+    p = Path(target_path).expanduser()
+    if not p.is_file():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    start_idx = raw.find(CAPSULE_START_MARKER)
+    end_idx = raw.find(CAPSULE_END_MARKER)
+    if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+        return raw[start_idx : end_idx + len(CAPSULE_END_MARKER)].strip()
+    stripped = raw.strip()
+    return stripped or None
+
+
+def compute_capsule_digest(markdown_payload: str) -> str:
+    """Hash a capsule's facts and relations, ignoring the volatile token-usage line."""
+    text = (markdown_payload or "").strip()
+    marker = "- **Active Facts"
+    idx = text.find(marker)
+    body = text[idx:] if idx != -1 else text
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def queue_session_capsule_inject(
+    lake: Any,
+    agent_id: str,
+    *,
+    markdown_payload: str,
+    capsule_tokens: int,
+    sidecar_path: Optional[str],
+    reason: str,
+    query: str = "",
+) -> bool:
+    """Persist pending capsule delivery metadata onto an existing session in `lake`."""
+    if not agent_id or not hasattr(lake, "get_agent_session") or not hasattr(lake, "upsert_agent_session"):
+        return False
+    sess = lake.get_agent_session(agent_id)
+    if sess is None:
+        return False
+    if not isinstance(sess.metadata, dict):
+        sess.metadata = {}
+    if sidecar_path:
+        sess.metadata["capsule_sidecar_path"] = str(sidecar_path)
+    sess.metadata["pending_capsule_inject"] = {
+        "reason": reason,
+        "query": query,
+        "capsule_tokens": int(capsule_tokens),
+        "digest": compute_capsule_digest(markdown_payload),
+        "updated_at": time.time(),
+    }
+    lake.upsert_agent_session(sess)
+    return True
 
 
 def _coerce_node(raw: Any) -> ConceptNode:
@@ -291,9 +365,29 @@ class DualDirectionRetriever:
             include_pinned=True,
         )
 
+        meta = session.metadata if isinstance(getattr(session, "metadata", None), dict) else {}
+        injected_names = [str(x).strip() for x in (meta.get("injected_concepts") or []) if str(x).strip()]
+        injected_nodes: List[ConceptNode] = []
+        seen_injected: Set[str] = set()
+        if injected_names:
+            for name in injected_names:
+                raw_node = None
+                if hasattr(self.lake, "get_concept"):
+                    try:
+                        raw_node = self.lake.get_concept(name)
+                    except TypeError:
+                        raw_node = self.lake.get_concept(name)
+                if raw_node is None:
+                    continue
+                coerced = _coerce_node(raw_node)
+                if coerced.tombstoned or coerced.node_id in seen_injected:
+                    continue
+                seen_injected.add(coerced.node_id)
+                injected_nodes.append(coerced)
+
         query_vec = compute_text_embedding(task_query) if task_query else []
-        ordered_candidates = sorted(
-            candidate_nodes,
+        ranked_subgraph = sorted(
+            [n for n in candidate_nodes if n.node_id not in seen_injected],
             key=lambda n: (
                 1 if n.pinned else 0,
                 self.score_node(n, task_query, query_vec, include_pinned=True),
@@ -301,6 +395,16 @@ class DualDirectionRetriever:
             ),
             reverse=True,
         )
+        ordered_candidates = [*injected_nodes, *ranked_subgraph]
+
+        if injected_nodes:
+            _, all_edges = self._load_graph(as_of=as_of)
+            cand_ids = {n.node_id for n in ordered_candidates}
+            edge_by_id = {e.edge_id: e for e in candidate_edges}
+            for e in all_edges:
+                if e.source_id in cand_ids and e.target_id in cand_ids and e.edge_id not in edge_by_id:
+                    edge_by_id[e.edge_id] = e
+            candidate_edges = list(edge_by_id.values())
 
         node_name_by_id: Dict[str, str] = {n.node_id: n.canonical_name for n in ordered_candidates}
         packed_nodes: List[ConceptNode] = []

@@ -18,7 +18,12 @@ from context_palace.models import (
     RelationEdge,
     compute_text_embedding,
 )
-from context_palace.retrieval import DualDirectionRetriever, _coerce_edge, _coerce_node
+from context_palace.retrieval import (
+    DualDirectionRetriever,
+    _coerce_edge,
+    _coerce_node,
+    queue_session_capsule_inject,
+)
 from context_palace.secrets import (
     check_secret_block,
     register_secret_block,
@@ -530,6 +535,16 @@ class ContextPalaceMCPServer:
                 self.retriever.inject_into_sidecar(capsule, str(sidecar_path))
                 result["sidecar_path"] = str(sidecar_path)
                 result["sidecar_injected"] = True
+                if queue_session_capsule_inject(
+                    self.lake,
+                    agent_id,
+                    markdown_payload=capsule.markdown_payload,
+                    capsule_tokens=capsule.capsule_tokens,
+                    sidecar_path=str(sidecar_path),
+                    reason="mcp_inject_capsule",
+                    query=task_query,
+                ):
+                    result["queued"] = True
             else:
                 result["sidecar_injected"] = False
             return result

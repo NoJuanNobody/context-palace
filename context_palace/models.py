@@ -6,7 +6,7 @@ Shared data models and interface contracts for the 4-worker Argon Swarm.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import math
 
 
@@ -65,6 +65,35 @@ class AgentSession:
         d["utilization_pct"] = self.utilization_pct
         d["needs_compaction"] = self.needs_compaction
         return d
+
+
+PRESERVED_SESSION_METADATA_KEYS: Tuple[str, ...] = (
+    "injected_concepts",
+    "injected_fidelity",
+    "injection_auto_pinned",
+    "compaction_undo",
+    "capsule_sidecar_path",
+    "pending_capsule_inject",
+    "last_injected_digest",
+    "last_injected_at",
+)
+
+
+def preserve_session_metadata(
+    target: AgentSession,
+    existing: Optional[AgentSession],
+    keys: Sequence[str] = PRESERVED_SESSION_METADATA_KEYS,
+) -> AgentSession:
+    """Copy Blocks-view and capsule-delivery state from `existing.metadata` onto `target.metadata`."""
+    if existing is None or not isinstance(getattr(existing, "metadata", None), dict):
+        return target
+    if not isinstance(target.metadata, dict):
+        target.metadata = {}
+    for key in keys:
+        if key in existing.metadata and existing.metadata[key] is not None:
+            if key not in target.metadata or not target.metadata[key]:
+                target.metadata[key] = existing.metadata[key]
+    return target
 
 
 @dataclass

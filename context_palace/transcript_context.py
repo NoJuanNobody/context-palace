@@ -439,6 +439,28 @@ def resolve_surrounding_chat(
     return [], "none"
 
 
+def _pick_fresher_turns(
+    lake_rows: Sequence[Dict[str, Any]],
+    file_turns: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Choose live on-disk transcript turns when they are newer/more complete than cached `chat_turns`."""
+    if lake_rows and file_turns:
+        last_db = lake_rows[-1]
+        last_file = file_turns[-1]
+        db_tid = int(last_db.get("turn_id") or 0)
+        file_tid = int(last_file.get("turn_id") or 0)
+        db_ts = float(last_db.get("timestamp") or 0.0)
+        file_ts = float(last_file.get("timestamp") or 0.0)
+        if len(file_turns) > len(lake_rows) or file_tid > db_tid or file_ts > (db_ts + 1.0):
+            return list(file_turns), "transcript_file"
+        return list(lake_rows), "lake_chat_turns"
+    if lake_rows:
+        return list(lake_rows), "lake_chat_turns"
+    if file_turns:
+        return list(file_turns), "transcript_file"
+    return [], "none"
+
+
 def resolve_session_log(
     lake: Any,
     agent_id: str,
@@ -450,23 +472,17 @@ def resolve_session_log(
     """
     Resolve a scrollable session trajectory log for `agent_id`, anchored around
     `focus_turn_id` and annotated with any concepts extracted on each turn.
+    Prefers the live on-disk transcript when it contains fresher turns than SQLite.
     """
     tid = int(focus_turn_id or 0)
     cmap = _concepts_by_turn_map(lake, agent_id)
 
+    lake_rows: List[Dict[str, Any]] = []
     if lake is not None and hasattr(lake, "list_chat_turns") and agent_id:
         try:
-            rows = lake.list_chat_turns(agent_id, after_turn=0, limit=max(limit, 500))
+            lake_rows = list(lake.list_chat_turns(agent_id, after_turn=0, limit=max(limit, 500)))
         except Exception:
-            rows = []
-        if rows:
-            focus_idx = _pick_focus_index(rows, tid, value_hint) if (tid > 0 or value_hint) else len(rows) - 1
-            if len(rows) > limit:
-                half = max(1, limit // 2)
-                lo = max(0, min(len(rows) - limit, focus_idx - half))
-                rows = rows[lo : lo + limit]
-                focus_idx = focus_idx - lo
-            return _turns_to_context(agent_id, rows, focus_idx=focus_idx, concepts_by_turn=cmap), "lake_chat_turns"
+            lake_rows = []
 
     tp = transcript_path
     if not tp and lake is not None and hasattr(lake, "get_agent_session") and agent_id:
@@ -475,16 +491,20 @@ def resolve_session_log(
             tp = getattr(sess, "transcript_path", None) if sess is not None else None
         except Exception:
             tp = None
+
+    file_turns: List[Dict[str, Any]] = []
     if tp and os.path.exists(os.path.expanduser(tp)):
-        parsed = parse_transcript_turns(tp, limit=max(limit, 2000))
-        if parsed:
-            focus_idx = _pick_focus_index(parsed, tid, value_hint) if (tid > 0 or value_hint) else len(parsed) - 1
-            if len(parsed) > limit:
-                half = max(1, limit // 2)
-                lo = max(0, min(len(parsed) - limit, focus_idx - half))
-                parsed = parsed[lo : lo + limit]
-                focus_idx = focus_idx - lo
-            return _turns_to_context(agent_id, parsed, focus_idx=focus_idx, concepts_by_turn=cmap), "transcript_file"
+        file_turns = parse_transcript_turns(tp, limit=max(limit, 2000))
+
+    chosen_rows, source_label = _pick_fresher_turns(lake_rows, file_turns)
+    if chosen_rows:
+        focus_idx = _pick_focus_index(chosen_rows, tid, value_hint) if (tid > 0 or value_hint) else len(chosen_rows) - 1
+        if len(chosen_rows) > limit:
+            half = max(1, limit // 2)
+            lo = max(0, min(len(chosen_rows) - limit, focus_idx - half))
+            chosen_rows = chosen_rows[lo : lo + limit]
+            focus_idx = focus_idx - lo
+        return _turns_to_context(agent_id, chosen_rows, focus_idx=focus_idx, concepts_by_turn=cmap), source_label
 
     if lake is not None and hasattr(lake, "list_agent_turn_revisions") and agent_id:
         try:
@@ -496,3 +516,562 @@ def resolve_session_log(
             return _turns_to_context(agent_id, revs, focus_idx=focus_idx, concepts_by_turn=cmap), "revisions_fallback"
 
     return [], "none"
+
+
+_PATH_ARG_KEYS = (
+    "path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "ScriptPath",
+    "file_path",
+    "filename",
+    "notebook_path",
+)
+_INSTRUCTION_FILENAMES = ("AGENTS.md", "GEMINI.md", "CLAUDE.md", ".cursorrules", "SOUL.md")
+
+
+def _extract_path_candidates_from_dict(data: Any) -> List[str]:
+    paths: List[str] = []
+    if not isinstance(data, dict):
+        return paths
+    for k in _PATH_ARG_KEYS:
+        val = data.get(k)
+        if isinstance(val, str):
+            cleaned = val.strip().strip('"').strip("'")
+            if cleaned and ("/" in cleaned or "." in cleaned) and len(cleaned) <= 260:
+                paths.append(cleaned)
+    return paths
+
+
+def _lookup_full_transcript_steps(transcript_path: Path, step_indices: Sequence[int]) -> Dict[int, str]:
+    """Fetch full untruncated `content` from sibling `transcript_full.jsonl` when Antigravity truncates checkpoints."""
+    want = {int(s) for s in step_indices if int(s) >= 0}
+    if not want:
+        return {}
+    full_path = transcript_path.with_name("transcript_full.jsonl")
+    if not full_path.is_file():
+        return {}
+    out: Dict[int, str] = {}
+    try:
+        with full_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                si = obj.get("step_index")
+                if isinstance(si, int) and si in want and isinstance(obj.get("content"), str):
+                    out[si] = obj["content"]
+                    if len(out) == len(want):
+                        break
+    except OSError:
+        pass
+    return out
+
+
+def _inspect_transcript_artifacts(transcript_path: Optional[str]) -> Dict[str, Any]:
+    """
+    Scan an Antigravity or Claude Code JSONL transcript for non-chat context loaded inside the window:
+    compaction checkpoints, instruction/hook attachments, tool calls, touched files, and latest token usage.
+    """
+    empty: Dict[str, Any] = {
+        "transcript_exists": False,
+        "transcript_path": str(transcript_path or ""),
+        "size_bytes": 0,
+        "step_count": 0,
+        "latest_usage": {},
+        "compaction_summaries": [],
+        "attachments": [],
+        "tools_used": {},
+        "files_touched": [],
+    }
+    if not transcript_path:
+        return empty
+    tp = Path(transcript_path).expanduser()
+    if not tp.is_file():
+        return empty
+
+    empty["transcript_exists"] = True
+    try:
+        empty["size_bytes"] = tp.stat().st_size
+        raw_lines = tp.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return empty
+
+    tools_used: Dict[str, int] = {}
+    files_seen: Dict[str, int] = {}
+    attachments: List[Dict[str, Any]] = []
+    att_seen: set[str] = set()
+    checkpoints: List[Dict[str, Any]] = []
+    truncated_step_indices: List[int] = []
+    latest_usage: Dict[str, Any] = {}
+    step_count = 0
+
+    def _record_file(path_str: str) -> None:
+        cleaned = path_str.strip().strip('"').strip("'")
+        if not cleaned or len(cleaned) > 260:
+            return
+        files_seen[cleaned] = files_seen.get(cleaned, 0) + 1
+
+    for idx, raw_line in enumerate(raw_lines, 1):
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        step_count += 1
+        rtype = str(obj.get("type") or "").strip()
+        subtype = str(obj.get("subtype") or "").strip()
+        ts = parse_timestamp_value(obj.get("created_at") or obj.get("timestamp") or obj.get("ts"))
+
+        # Antigravity usage + tool calls
+        if rtype in ("PLANNER_RESPONSE", "CHECKPOINT"):
+            u: Dict[str, Any] = {}
+            for uk in ("input_tokens", "cache_read_tokens", "output_tokens"):
+                if isinstance(obj.get(uk), int):
+                    u[uk] = obj[uk]
+            if u:
+                latest_usage = u
+
+        if rtype == "PLANNER_RESPONSE" and isinstance(obj.get("tool_calls"), list):
+            for tc in obj["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "").strip()
+                if tname:
+                    tools_used[tname] = tools_used.get(tname, 0) + 1
+                args_obj = tc.get("args")
+                if isinstance(args_obj, str):
+                    try:
+                        args_obj = json.loads(args_obj)
+                    except Exception:
+                        args_obj = None
+                for fp in _extract_path_candidates_from_dict(args_obj):
+                    _record_file(fp)
+
+        # Antigravity CHECKPOINT or post-compaction <CONTEXT_SUMMARY> in USER_INPUT
+        if rtype == "CHECKPOINT":
+            si = obj.get("step_index")
+            step_i = int(si) if isinstance(si, int) else idx
+            tfields = obj.get("truncated_fields") or []
+            if "content" in tfields:
+                truncated_step_indices.append(step_i)
+            checkpoints.append(
+                {
+                    "kind": "antigravity_checkpoint",
+                    "step_index": step_i,
+                    "timestamp": ts,
+                    "summary": scrub_text(str(obj.get("content") or "")),
+                }
+            )
+        elif rtype == "USER_INPUT":
+            raw_c = str(obj.get("content") or "")
+            if "<CONTEXT_SUMMARY>" in raw_c:
+                m = re.search(r"<CONTEXT_SUMMARY>(.*?)</CONTEXT_SUMMARY>", raw_c, flags=re.DOTALL | re.IGNORECASE)
+                if m and m.group(1).strip():
+                    si = obj.get("step_index")
+                    checkpoints.append(
+                        {
+                            "kind": "context_summary",
+                            "step_index": int(si) if isinstance(si, int) else idx,
+                            "timestamp": ts,
+                            "summary": scrub_text(m.group(1).strip()),
+                        }
+                    )
+
+        # Claude Code system compaction / away summaries
+        if rtype == "system" and (subtype in ("away_summary", "compact_boundary", "microcompact_boundary") or obj.get("isCompactSummary")):
+            body = str(obj.get("content") or "").strip()
+            if body:
+                checkpoints.append(
+                    {
+                        "kind": f"claude_{subtype or 'compact'}",
+                        "step_index": idx,
+                        "timestamp": ts,
+                        "summary": scrub_text(body),
+                    }
+                )
+
+        # Claude Code assistant usage + tool_use
+        if rtype == "assistant" and isinstance(obj.get("message"), dict):
+            msg = obj["message"]
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                latest_usage = {
+                    k: usage[k]
+                    for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+                    if isinstance(usage.get(k), int)
+                } or latest_usage
+            content = msg.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tname = str(blk.get("name") or "").strip()
+                        if tname:
+                            tools_used[tname] = tools_used.get(tname, 0) + 1
+                        for fp in _extract_path_candidates_from_dict(blk.get("input")):
+                            _record_file(fp)
+
+        # Claude Code loaded instructions / hooks / session_context / edited files
+        if rtype == "attachment" and isinstance(obj.get("attachment"), dict):
+            att = obj["attachment"]
+            at = str(att.get("type") or "").strip()
+            if at == "instructions" and isinstance(att.get("files"), list):
+                for fi in att["files"]:
+                    if not isinstance(fi, dict):
+                        continue
+                    fp = str(fi.get("path") or "").strip()
+                    key = f"instructions:{fp}"
+                    if fp and key not in att_seen:
+                        att_seen.add(key)
+                        content_str = str(fi.get("content") or "")
+                        attachments.append(
+                            {
+                                "kind": "instructions",
+                                "label": f"{fi.get('type', 'User')}: {fp}",
+                                "path": fp,
+                                "chars": len(content_str),
+                                "preview": scrub_text(content_str[:280]),
+                            }
+                        )
+            elif at == "hook_additional_context":
+                items = att.get("content") if isinstance(att.get("content"), list) else [att.get("content")]
+                text_joined = "\n".join(str(x) for x in items if x).strip()
+                sig = f"hook_ctx:{text_joined[:80]}"
+                if text_joined and sig not in att_seen:
+                    att_seen.add(sig)
+                    attachments.append(
+                        {
+                            "kind": "hook_additional_context",
+                            "label": "Hook Additional Context",
+                            "chars": len(text_joined),
+                            "preview": scrub_text(text_joined[:320]),
+                        }
+                    )
+            elif at == "hook_success":
+                hname = str(att.get("hookName") or att.get("hookEvent") or "hook")
+                stdout = str(att.get("stdout") or "").strip()
+                preview = stdout
+                if stdout.startswith("{"):
+                    try:
+                        parsed_s = json.loads(stdout)
+                        add_ctx = (parsed_s.get("hookSpecificOutput") or {}).get("additionalContext")
+                        if isinstance(add_ctx, str) and add_ctx.strip():
+                            preview = add_ctx.strip()
+                    except Exception:
+                        pass
+                sig = f"hook:{hname}:{preview[:80]}"
+                if preview and sig not in att_seen:
+                    att_seen.add(sig)
+                    attachments.append(
+                        {
+                            "kind": "hook_injection",
+                            "label": f"Hook ({hname})",
+                            "chars": len(preview),
+                            "preview": scrub_text(preview[:320]),
+                        }
+                    )
+            elif at == "session_context" and isinstance(att.get("context"), dict):
+                ctx_keys = sorted(str(k) for k in att["context"].keys())
+                sig = f"session_context:{','.join(ctx_keys)}"
+                if ctx_keys and sig not in att_seen:
+                    att_seen.add(sig)
+                    attachments.append(
+                        {
+                            "kind": "session_context",
+                            "label": "Session Context Keys",
+                            "chars": sum(len(str(v)) for v in att["context"].values()),
+                            "preview": ", ".join(ctx_keys),
+                        }
+                    )
+            elif at == "edited_text_file":
+                fp = str(att.get("filename") or "").strip()
+                if fp:
+                    _record_file(fp)
+
+    if truncated_step_indices and checkpoints:
+        full_map = _lookup_full_transcript_steps(tp, truncated_step_indices)
+        for cp in checkpoints:
+            si = int(cp.get("step_index") or -1)
+            if si in full_map:
+                cp["summary"] = scrub_text(full_map[si])
+
+    top_files = [
+        {"path": p, "references": cnt}
+        for p, cnt in sorted(files_seen.items(), key=lambda kv: (-kv[1], kv[0]))[:30]
+    ]
+    return {
+        "transcript_exists": True,
+        "transcript_path": str(tp),
+        "size_bytes": empty["size_bytes"],
+        "step_count": step_count,
+        "latest_usage": latest_usage,
+        "compaction_summaries": checkpoints[-3:],
+        "attachments": attachments[-12:],
+        "tools_used": dict(sorted(tools_used.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "files_touched": top_files,
+    }
+
+
+def _discover_workspace_instruction_files(cwd: Optional[str]) -> List[Dict[str, Any]]:
+    """Inspect instruction/rule files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, ...) loaded for `cwd` and `$HOME`."""
+    candidates: List[Tuple[str, Path]] = []
+    home = Path.home()
+    if cwd:
+        cur = Path(cwd).expanduser()
+        for depth in range(4):
+            for fname in _INSTRUCTION_FILENAMES:
+                candidates.append(("workspace" if depth == 0 else "parent", cur / fname))
+            candidates.append(("workspace", cur / ".claude" / "CLAUDE.md"))
+            if cur == home or cur.parent == cur:
+                break
+            cur = cur.parent
+    candidates.extend(
+        [
+            ("home", home / "AGENTS.md"),
+            ("home", home / "GEMINI.md"),
+            ("home", home / ".claude" / "CLAUDE.md"),
+            ("home", home / ".gemini" / "GEMINI.md"),
+        ]
+    )
+    found: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for scope, path in candidates:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        if resolved in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(resolved)
+        try:
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        found.append(
+            {
+                "scope": scope,
+                "name": path.name,
+                "path": str(path),
+                "size_bytes": len(raw.encode("utf-8")),
+                "est_tokens": max(1, len(raw) // 4),
+                "preview": scrub_text(raw[:240].strip()),
+            }
+        )
+    return found
+
+
+def inspect_session_context(
+    lake: Any,
+    agent_id: str,
+    *,
+    turn_limit: int = 40,
+    focus_turn_id: int = 0,
+    value_hint: str = "",
+) -> Dict[str, Any]:
+    """
+    Build a complete, secret-scrubbed inspection report of what is currently loaded inside
+    `agent_id`'s context window: telemetry, Context Palace injected concepts & sidecar capsule,
+    active compaction checkpoint summaries, rule/hook files, touched files/tools, and live turns.
+    """
+    from context_palace.retrieval import (
+        compute_capsule_digest,
+        default_capsule_sidecar_path,
+        extract_sidecar_capsule_block,
+    )
+    from context_palace.window_identity import describe_window
+
+    sess = lake.get_agent_session(agent_id) if (lake is not None and hasattr(lake, "get_agent_session")) else None
+    meta = dict(getattr(sess, "metadata", None) or {}) if sess is not None else {}
+    tp = getattr(sess, "transcript_path", None) if sess is not None else None
+    cwd = str(meta.get("cwd") or "")
+
+    # Resolve Palace concepts injected into this window + pinned lake pool
+    nodes = list(lake.list_concepts(include_tombstoned=False)) if (lake is not None and hasattr(lake, "list_concepts")) else []
+    node_by_name = {n.canonical_name: n for n in nodes}
+    fidelity_map = meta.get("injected_fidelity") if isinstance(meta.get("injected_fidelity"), dict) else {}
+    injected_names = list(meta.get("injected_concepts") or [])
+    injected_items: List[Dict[str, Any]] = []
+    for cname in injected_names:
+        n = node_by_name.get(cname)
+        injected_items.append(
+            {
+                "name": cname,
+                "fidelity": str(fidelity_map.get(cname, "full")),
+                "category": getattr(n, "category", "unknown") if n else "unknown",
+                "summary": scrub_text((getattr(n, "summary", "") or getattr(n, "active_value", "") or "")[:160]) if n else "",
+            }
+        )
+
+    pinned_nodes = [n for n in nodes if getattr(n, "pinned", False)]
+    sidecar_path = str(meta.get("capsule_sidecar_path") or default_capsule_sidecar_path(agent_id))
+    sidecar_block = extract_sidecar_capsule_block(sidecar_path)
+    sidecar_facts_count = 0
+    if sidecar_block:
+        sidecar_facts_count = sum(1 for ln in sidecar_block.splitlines() if ln.lstrip().startswith("- ["))
+
+    transcript_info = _inspect_transcript_artifacts(tp)
+    instructions = _discover_workspace_instruction_files(cwd)
+    turns, turns_source = resolve_session_log(
+        lake,
+        agent_id=agent_id,
+        focus_turn_id=focus_turn_id,
+        limit=turn_limit,
+        transcript_path=tp,
+        value_hint=value_hint,
+    )
+
+    if sess is not None:
+        win_desc = describe_window(sess)
+        sess_info: Dict[str, Any] = {
+            "agent_id": sess.agent_id,
+            "registered": True,
+            "harness_type": sess.harness_type,
+            "model_id": sess.model_id,
+            "used_tokens": sess.used_tokens,
+            "max_context_tokens": sess.max_context_tokens,
+            "remaining_headroom": sess.remaining_headroom,
+            "utilization_pct": round(sess.utilization_pct, 2),
+            "needs_compaction": bool(sess.needs_compaction),
+            "last_processed_turn": int(sess.last_processed_turn or 0),
+            "transcript_path": tp or "",
+            "window": win_desc,
+        }
+    else:
+        sess_info = {
+            "agent_id": agent_id,
+            "registered": False,
+            "harness_type": "unknown",
+            "model_id": "unknown",
+            "used_tokens": 0,
+            "max_context_tokens": 0,
+            "remaining_headroom": 0,
+            "utilization_pct": 0.0,
+            "needs_compaction": False,
+            "last_processed_turn": 0,
+            "transcript_path": tp or "",
+            "window": {"display_label": agent_id, "cwd": cwd, "full_location": ""},
+        }
+
+    return {
+        "status": "ok",
+        "session": sess_info,
+        "palace_context": {
+            "injected_concepts": injected_items,
+            "pinned_lake_count": len(pinned_nodes),
+            "pinned_concept_names": [n.canonical_name for n in pinned_nodes[:30]],
+            "pending_capsule_inject": meta.get("pending_capsule_inject"),
+            "last_injected_digest": meta.get("last_injected_digest"),
+            "last_injected_at": meta.get("last_injected_at"),
+            "compaction_history": meta.get("compaction_history") or [],
+            "sidecar_path": sidecar_path,
+            "sidecar_exists": bool(sidecar_block),
+            "sidecar_digest": compute_capsule_digest(sidecar_block) if sidecar_block else None,
+            "sidecar_facts_count": sidecar_facts_count,
+            "sidecar_markdown": scrub_text(sidecar_block) if sidecar_block else "",
+        },
+        "instruction_files": instructions,
+        "transcript_context": transcript_info,
+        "turns_source": turns_source,
+        "turn_count": len(turns),
+        "turns": [t.to_dict() for t in turns],
+    }
+
+
+def format_session_context_markdown(report: Dict[str, Any], *, max_turns: int = 10) -> str:
+    """Render an `inspect_session_context` report into concise, scannable Markdown."""
+    s = report.get("session", {})
+    w = s.get("window", {})
+    pc = report.get("palace_context", {})
+    tc = report.get("transcript_context", {})
+    inst = report.get("instruction_files", [])
+    turns = report.get("turns", [])
+
+    lines: List[str] = [
+        f"## Session Context Inspector: `{s.get('agent_id', '')}`",
+        f"- **Window:** {w.get('display_label') or s.get('agent_id', '')} ({s.get('harness_type')} · `{s.get('model_id')}`)",
+    ]
+    if s.get("max_context_tokens"):
+        lines.append(
+            f"- **Utilization:** `{s.get('used_tokens', 0):,} / {s.get('max_context_tokens', 0):,}` tokens "
+            f"(`{s.get('utilization_pct', 0.0):.2f}%` · `{s.get('remaining_headroom', 0):,}` headroom)"
+        )
+    if tc.get("latest_usage"):
+        u = tc["latest_usage"]
+        usage_parts = [f"{k}={v:,}" for k, v in u.items()]
+        lines.append(f"- **Latest API Usage:** {', '.join(usage_parts)}")
+    if s.get("transcript_path"):
+        lines.append(
+            f"- **Transcript:** `{s['transcript_path']}` "
+            f"({tc.get('step_count', 0)} steps, source=`{report.get('turns_source', 'none')}`)"
+        )
+
+    lines.append("")
+    lines.append("### 1. Context Palace Injected & Pinned Layer")
+    inj = pc.get("injected_concepts") or []
+    lines.append(
+        f"- **Manually Injected Window Blocks ({len(inj)}):** "
+        + (", ".join(f"`{i['name']}` ({i['fidelity']})" for i in inj) if inj else "(none — using proactive lake pins)")
+    )
+    lines.append(
+        f"- **Sidecar Capsule:** `{pc.get('sidecar_path', '')}` "
+        + (
+            f"({pc.get('sidecar_facts_count', 0)} facts, digest=`{pc.get('sidecar_digest')}`)"
+            if pc.get("sidecar_exists")
+            else "(not written yet)"
+        )
+    )
+    if pc.get("pending_capsule_inject"):
+        lines.append(f"- **Pending Hook Push:** `{pc['pending_capsule_inject'].get('reason', 'queued')}`")
+    lines.append(f"- **Lake Pinned Pool:** {pc.get('pinned_lake_count', 0)} pinned concept(s)")
+    if pc.get("sidecar_markdown"):
+        lines.append("")
+        lines.append(pc["sidecar_markdown"])
+
+    compactions = tc.get("compaction_summaries") or []
+    if compactions:
+        lines.append("")
+        lines.append(f"### 2. Active Compaction Checkpoint / Summary ({len(compactions)} recorded)")
+        latest_cp = compactions[-1]
+        lines.append(f"- **Latest:** `{latest_cp.get('kind')}` at step {latest_cp.get('step_index')}")
+        lines.append("")
+        lines.append(latest_cp.get("summary", "")[:2400])
+
+    if inst or tc.get("attachments"):
+        lines.append("")
+        lines.append("### 3. Loaded Rule Files & Hook Attachments")
+        for f in inst:
+            lines.append(f"- **[{f['scope']}]** `{f['path']}` (~{f['est_tokens']:,} tok, {f['size_bytes']:,} B)")
+        for att in tc.get("attachments", []):
+            lines.append(f"- **[{att['kind']}]** {att['label']}: {att['preview'][:160].replace(chr(10), ' ')}")
+
+    tools = tc.get("tools_used") or {}
+    files = tc.get("files_touched") or []
+    if tools or files:
+        lines.append("")
+        lines.append("### 4. Active Files & Tools in Window")
+        if tools:
+            top_t = ", ".join(f"`{k}`×{v}" for k, v in list(tools.items())[:10])
+            lines.append(f"- **Tool Calls:** {top_t}")
+        for fi in files[:15]:
+            lines.append(f"- `{fi['path']}` ({fi['references']}×)")
+
+    if turns and max_turns > 0:
+        tail = turns[-max_turns:]
+        lines.append("")
+        lines.append(f"### 5. Recent Live Turns (showing last {len(tail)} of {len(turns)})")
+        for t in tail:
+            snippet = str(t.get("content") or "").replace("\n", " ")[:240]
+            lines.append(f"- **T{t.get('turn_id')} [{str(t.get('role', '')).upper()}]:** {snippet}")
+
+    return "\n".join(lines)

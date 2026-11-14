@@ -9,6 +9,7 @@ the Bitemporal Knowledge Graph, Relationships & Consensus Audit log, and full CR
 from __future__ import annotations
 
 import inspect
+import time
 from typing import Any, Dict, List, Optional
 
 try:
@@ -117,6 +118,10 @@ from context_palace.models import (
     ContextCapsule,
     RelationEdge,
     estimate_tokens,
+)
+from context_palace.retrieval import (
+    default_capsule_sidecar_path,
+    queue_session_capsule_inject,
 )
 
 
@@ -886,12 +891,16 @@ class MemoryPalaceTUI:
             sidecar_path_res = None
             target_agent_id = payload.get("agent_id") or self.selected_agent_id
             query = payload.get("query", "")
+            reason = str(payload.get("reason") or "pin_inject")
             sidecar_path = payload.get("sidecar_path")
+            write_sidecar = bool(payload.get("write_sidecar", True))
 
             if self.retriever is not None and target_agent_id:
                 session_obj = None
+                session_in_lake = False
                 if hasattr(self.lake, "get_agent_session"):
                     session_obj = self.lake.get_agent_session(target_agent_id)
+                    session_in_lake = session_obj is not None
                 if session_obj is None:
                     session_obj = AgentSession(
                         agent_id=target_agent_id,
@@ -900,6 +909,9 @@ class MemoryPalaceTUI:
                         max_context_tokens=1_000_000,
                         used_tokens=0,
                     )
+                if not sidecar_path and write_sidecar:
+                    meta = session_obj.metadata if isinstance(getattr(session_obj, "metadata", None), dict) else {}
+                    sidecar_path = meta.get("capsule_sidecar_path") or default_capsule_sidecar_path(target_agent_id)
                 capsule = _call_compatible(
                     self.retriever.build_context_capsule,
                     session=session_obj,
@@ -912,20 +924,44 @@ class MemoryPalaceTUI:
                     self.retriever.inject_into_sidecar(capsule, sidecar_path)
                     sidecar_path_res = str(sidecar_path)
                 capsule_dict = capsule.to_dict() if hasattr(capsule, "to_dict") else capsule
+                capsule_md = str(
+                    (capsule_dict.get("markdown_payload") if isinstance(capsule_dict, dict) else getattr(capsule, "markdown_payload", ""))
+                    or ""
+                )
+                capsule_tokens = int(
+                    (capsule_dict.get("capsule_tokens") if isinstance(capsule_dict, dict) else getattr(capsule, "capsule_tokens", 0))
+                    or 0
+                )
+                queued = bool(
+                    session_in_lake
+                    and queue_session_capsule_inject(
+                        self.lake,
+                        target_agent_id,
+                        markdown_payload=capsule_md,
+                        capsule_tokens=capsule_tokens,
+                        sidecar_path=sidecar_path_res,
+                        reason=reason,
+                        query=query,
+                    )
+                )
                 if isinstance(capsule_dict, dict):
                     self.last_capsule = dict(capsule_dict)
                     self.last_capsule.pop("nodes", None)
                     self.last_capsule.pop("edges", None)
                     self.last_capsule.pop("markdown_payload", None)
                     self.last_capsule["sidecar_path"] = sidecar_path_res
+                    self.last_capsule["queued"] = queued
 
-            self.status_message = f"Pinned '{identifier or ''}' & prepared capsule"
+            self.status_message = (
+                f"Pinned '{identifier or ''}' & injected capsule ({sidecar_path_res or 'memory'})"
+            )
             return {
                 "status": "ok",
                 "action": "pin_and_inject",
                 "node": pinned_node.to_dict() if (pinned_node and hasattr(pinned_node, "to_dict")) else pinned_node,
                 "capsule": capsule_dict,
                 "sidecar_path": sidecar_path_res,
+                "queued": bool(target_agent_id),
             }
 
         if action_key == "m":
@@ -1034,6 +1070,11 @@ class MemoryPalaceTUI:
                 self.status_message = f"Deleted agent session '{agent_id}'"
                 return {"status": "ok", "action": "delete_session", "deleted": bool(deleted), "agent_id": agent_id}
             existing_sess = self.lake.get_agent_session(agent_id) if hasattr(self.lake, "get_agent_session") else None
+            existing_meta = (
+                dict(existing_sess.metadata)
+                if existing_sess is not None and isinstance(existing_sess.metadata, dict)
+                else {}
+            )
             sess = AgentSession(
                 agent_id=agent_id,
                 harness_type=str(payload.get("harness_type") or (existing_sess.harness_type if existing_sess else "antigravity")),
@@ -1043,6 +1084,7 @@ class MemoryPalaceTUI:
                 transcript_path=existing_sess.transcript_path if existing_sess else None,
                 last_processed_turn=existing_sess.last_processed_turn if existing_sess else 0,
                 last_byte_offset=existing_sess.last_byte_offset if existing_sess else 0,
+                metadata=existing_meta,
             )
             saved = self.lake.upsert_agent_session(sess)
             self.selected_agent_id = agent_id
@@ -1121,8 +1163,7 @@ class MemoryPalaceTUI:
                 self.lake.upsert_agent_session(sess)
                 c_info = summarize_concept(node.canonical_name, node.active_value, node.summary, node.category)
                 short_topic = scrub_text(c_info["short_topic"])
-                sidecar_dir = os.path.expanduser("~/.context_palace/capsules")
-                sidecar_path = os.path.join(sidecar_dir, f"{agent_id}.md")
+                sidecar_path = default_capsule_sidecar_path(agent_id)
                 cap_res = self.execute_key_action(
                     "p",
                     {
@@ -1130,6 +1171,7 @@ class MemoryPalaceTUI:
                         "agent_id": agent_id,
                         "query": f"{short_topic} {node.canonical_name}",
                         "sidecar_path": sidecar_path,
+                        "reason": "lake_to_window",
                     },
                 )
                 self.selected_node_id = node.canonical_name
@@ -1223,7 +1265,34 @@ class MemoryPalaceTUI:
                     sess.metadata["injected_concepts"] = injected
                     if isinstance(sess.metadata.get("injected_fidelity"), dict):
                         sess.metadata["injected_fidelity"].pop(node_ref, None)
+                    auto_pinned = list(sess.metadata.get("injection_auto_pinned") or [])
+                    if node_ref in auto_pinned:
+                        sess.metadata["injection_auto_pinned"] = [c for c in auto_pinned if c != node_ref]
+                        held_elsewhere = False
+                        if hasattr(self.lake, "list_agent_sessions"):
+                            for other in self.lake.list_agent_sessions():
+                                if other.agent_id != agent_id and isinstance(other.metadata, dict):
+                                    if node_ref in (other.metadata.get("injected_concepts") or []):
+                                        held_elsewhere = True
+                                        break
+                        if not held_elsewhere and hasattr(self.lake, "pin_concept"):
+                            try:
+                                self.lake.pin_concept(node_ref, pinned=False)
+                            except Exception:
+                                pass
                     self.lake.upsert_agent_session(sess)
+                    try:
+                        self.execute_key_action(
+                            "p",
+                            {
+                                "agent_id": agent_id,
+                                "query": "remove_from_window",
+                                "sidecar_path": default_capsule_sidecar_path(agent_id),
+                                "reason": "remove_from_window",
+                            },
+                        )
+                    except Exception:
+                        pass
                 self.status_message = f"Removed '{node_ref}' from Window '{agent_id}' context capsule"
                 return {
                     "status": "ok",
@@ -1261,10 +1330,29 @@ class MemoryPalaceTUI:
                         raise ValueError(f"Nothing to undo for window {agent_id!r}.")
                     tokens_before = _set_tokens(list(sess.metadata.get("injected_concepts") or []))
                     sess.metadata["injected_concepts"] = list(undo.get("previous_injected") or [])
+                    repin_names = list(undo.get("unpinned_on_compact") or [])
                     sess.metadata.pop("compaction_undo", None)
                     self.lake.upsert_agent_session(sess)
+                    for rnm in repin_names:
+                        if hasattr(self.lake, "pin_concept"):
+                            try:
+                                self.lake.pin_concept(rnm, pinned=True)
+                            except Exception:
+                                pass
                     self.lake.delete_concept(str(undo.get("capsule") or ""))  # soft delete (tombstone)
                     tokens_after = _set_tokens(sess.metadata["injected_concepts"])
+                    try:
+                        self.execute_key_action(
+                            "p",
+                            {
+                                "agent_id": agent_id,
+                                "query": "undo compaction",
+                                "sidecar_path": default_capsule_sidecar_path(agent_id),
+                                "reason": "undo_compaction",
+                            },
+                        )
+                    except Exception:
+                        pass
                     self.status_message = f"Undid compaction in Window '{agent_id}' (capsule '{undo.get('capsule')}' tombstoned)"
                     return {
                         "status": "ok",
@@ -1312,10 +1400,25 @@ class MemoryPalaceTUI:
                     provenance_type="user_explicit",
                 )
                 new_injected = [*pinned_names, capsule.canonical_name]
+                held_elsewhere: set[str] = set()
+                if hasattr(self.lake, "list_agent_sessions"):
+                    for other in self.lake.list_agent_sessions():
+                        if other.agent_id != agent_id and isinstance(other.metadata, dict):
+                            held_elsewhere.update(str(x) for x in (other.metadata.get("injected_concepts") or []))
+                unpinned_on_compact: List[str] = []
+                for nd in fuse_nodes:
+                    if nd.pinned and nd.canonical_name in auto_pinned and nd.canonical_name not in held_elsewhere:
+                        if hasattr(self.lake, "pin_concept"):
+                            try:
+                                self.lake.pin_concept(nd.canonical_name, pinned=False)
+                                unpinned_on_compact.append(nd.canonical_name)
+                            except Exception:
+                                pass
                 sess.metadata["compaction_undo"] = {
                     "previous_injected": injected,
                     "capsule": capsule.canonical_name,
                     "fused": [n.canonical_name for n in fuse_nodes],
+                    "unpinned_on_compact": unpinned_on_compact,
                     "at": _time.time(),
                 }
                 sess.metadata["injected_concepts"] = new_injected
@@ -1323,6 +1426,7 @@ class MemoryPalaceTUI:
                 sess.metadata["injection_auto_pinned"] = [*auto_pinned, capsule.canonical_name]
                 self.lake.upsert_agent_session(sess)
                 tokens_after = _set_tokens(new_injected)
+                sidecar_out = default_capsule_sidecar_path(agent_id)
                 try:
                     self.execute_key_action(
                         "p",
@@ -1330,14 +1434,15 @@ class MemoryPalaceTUI:
                             "node_id_or_name": capsule.canonical_name,
                             "agent_id": agent_id,
                             "query": capsule.canonical_name,
-                            "sidecar_path": os.path.join(os.path.expanduser("~/.context_palace/capsules"), f"{agent_id}.md"),
+                            "sidecar_path": sidecar_out,
+                            "reason": "compact_window",
                         },
                     )
                 except Exception:
                     pass  # sidecar refresh is best-effort; metadata is the source of truth
                 self.status_message = (
                     f"Compacted {len(fuse_nodes)} blocks in Window '{agent_id}' -> {capsule.canonical_name} "
-                    f"(~{tokens_before} -> ~{tokens_after} tok; live transcript untouched)"
+                    f"(~{tokens_before} -> ~{tokens_after} tok; queued for next turn)"
                 )
                 return {
                     "status": "ok",
@@ -1350,7 +1455,51 @@ class MemoryPalaceTUI:
                     "injected_concepts": new_injected,
                     "tokens_before": tokens_before,
                     "tokens_after": tokens_after,
+                    "sidecar_path": sidecar_out,
                 }
+
+        if action_key == "compact":
+            agent_id = str(payload.get("agent_id") or self.selected_agent_id or "").strip()
+            if not agent_id:
+                raise ValueError("Missing 'agent_id' in payload for compact action.")
+            query = str(payload.get("query") or "context compaction")
+            sidecar_out = str(payload.get("sidecar_path") or default_capsule_sidecar_path(agent_id))
+            sess = self.lake.get_agent_session(agent_id) if hasattr(self.lake, "get_agent_session") else None
+            if sess is not None and isinstance(sess.metadata, dict):
+                injected = list(sess.metadata.get("injected_concepts") or [])
+                auto_pinned = set(sess.metadata.get("injection_auto_pinned") or [])
+                fusible = sum(
+                    1
+                    for nm in injected
+                    for nd in (self.lake.get_concept(nm),)
+                    if nd is not None and (not nd.pinned or nd.canonical_name in auto_pinned)
+                )
+                if fusible >= 2:
+                    comp_res = self.execute_key_action("dnd", {"op": "compact_window", "agent_id": agent_id})
+                    return {
+                        **comp_res,
+                        "action": "compact_and_inject",
+                        "queued": True,
+                    }
+            cap_res = self.execute_key_action(
+                "p",
+                {
+                    "agent_id": agent_id,
+                    "query": query,
+                    "sidecar_path": sidecar_out,
+                    "reason": "compact_inject",
+                },
+            )
+            self.status_message = f"Injected compact capsule for '{agent_id}' -> {cap_res.get('sidecar_path') or sidecar_out}"
+            return {
+                "status": "ok",
+                "action": "compact_and_inject",
+                "agent_id": agent_id,
+                "fused_count": 0,
+                "capsule": cap_res.get("capsule"),
+                "sidecar_path": cap_res.get("sidecar_path") or sidecar_out,
+                "queued": True,
+            }
 
         raise ValueError(f"Unsupported key action: {key!r}")
 

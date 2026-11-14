@@ -64,6 +64,44 @@ def _modal_click(base_style: str, action: str, *args: Any) -> Style:
     return Style.parse(base_style) + Style(meta=meta)
 
 
+def _format_compact_audit_lines(agent_id: str, res: Dict[str, Any]) -> List[str]:
+    """Build concise audit lines for a completed compact/inject action."""
+    fused = int(res.get("fused_count") or 0)
+    cap = res.get("capsule")
+    sidecar = res.get("sidecar_path") or ""
+    if fused >= 2:
+        lines = [
+            f"palace$ compact {agent_id} (fused {fused} blocks -> {cap})",
+            f"  ~{res.get('tokens_before', 0):,} -> ~{res.get('tokens_after', 0):,} tok",
+        ]
+    else:
+        tok = (cap.get("capsule_tokens", 0) if isinstance(cap, dict) else 0)
+        lines = [
+            f"palace$ compact {agent_id}",
+            f"  capsule {tok:,} tok -> {agent_id}",
+        ]
+    if sidecar:
+        lines.append(f"  sidecar {sidecar} (queued for next turn)")
+    return lines
+
+
+def _apply_agent_crud_result(tui: Any, res: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Apply an `AgentCrudScreen` result (`upsert`, `compact`, `delete`) uniformly."""
+    op = str(res.get("op") or "")
+    if op == "upsert":
+        out = tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
+        return f"Saved session '{res['payload']['agent_id']}'", out
+    if op == "compact":
+        pl = res["payload"]
+        tui.execute_key_action("s", {"op": "upsert", **pl})
+        out = tui.execute_key_action("compact", {"agent_id": pl["agent_id"], "query": "context compaction"})
+        return f"Compacted & queued capsule for '{pl['agent_id']}'", out
+    if op == "delete":
+        out = tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
+        return f"Deleted session '{res['agent_id']}'", out
+    raise ValueError(f"Unsupported agent CRUD operation: {op!r}")
+
+
 class PromptScreen(ModalScreen[Optional[Dict[str, str]]]):
     """Hairline modal that collects the arguments for one hotkey action (with clickable buttons)."""
 
@@ -997,7 +1035,14 @@ class CrudHubScreen(ModalScreen[Optional[Dict[str, Any]]]):
         self.dismiss({"next": "edit_agent", "agent_id": agent_id})
 
     def action_compact_agent(self, agent_id: str) -> None:
-        self.tui.execute_key_action("p", {"agent_id": agent_id, "query": "compaction"})
+        res = self.tui.execute_key_action("compact", {"agent_id": agent_id, "query": "compaction"})
+        try:
+            self.app.notify(
+                f"Compacted & queued capsule for {agent_id} ({res.get('sidecar_path') or 'sidecar'})",
+                timeout=5,
+            )
+        except Exception:
+            pass
         self._render_hub()
 
     def action_del_agent(self, agent_id: str) -> None:
@@ -2701,15 +2746,8 @@ class SessionChatScreen(ModalScreen[Optional[str]]):
 
         def _done(res: Optional[Dict[str, Any]]) -> None:
             if res and res.get("op") in ("upsert", "compact", "delete"):
-                op = res["op"]
                 try:
-                    if op == "upsert":
-                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
-                    elif op == "compact":
-                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
-                        self.tui.execute_key_action("p", {"agent_id": res["payload"]["agent_id"], "query": "compaction"})
-                    elif op == "delete":
-                        self.tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
+                    self.status_note, _ = _apply_agent_crud_result(self.tui, res)
                 except Exception as exc:
                     self.status_note = f"Session error: {exc}"
             self._render_log()
@@ -3169,15 +3207,8 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
 
         def _done(res: Optional[Dict[str, Any]]) -> None:
             if res and res.get("op") in ("upsert", "compact", "delete"):
-                op = res["op"]
                 try:
-                    if op == "upsert":
-                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
-                    elif op == "compact":
-                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
-                        self.tui.execute_key_action("p", {"agent_id": res["payload"]["agent_id"], "query": "compaction"})
-                    elif op == "delete":
-                        self.tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
+                    self.status_note, _ = _apply_agent_crud_result(self.tui, res)
                 except Exception as exc:
                     self.status_note = f"Session error: {exc}"
             self.render_detail()
@@ -3894,12 +3925,9 @@ class ContextPalaceApp(App[None]):
                 pl = res["payload"]
                 self.tui.execute_key_action("s", {"op": "upsert", **pl})
                 self._run(
-                    "p",
+                    "compact",
                     {"agent_id": pl["agent_id"], "query": "context compaction"},
-                    lambda r: [
-                        f"palace$ compact {pl['agent_id']}",
-                        f"  capsule {(r.get('capsule') or {}).get('capsule_tokens', 0):,} tok",
-                    ],
+                    lambda r: _format_compact_audit_lines(pl["agent_id"], r),
                 )
             elif op == "delete":
                 aid = res["agent_id"]
@@ -3917,12 +3945,9 @@ class ContextPalaceApp(App[None]):
     def action_compact_agent(self, agent_id: str) -> None:
         self.tui.selected_agent_id = agent_id
         self._run(
-            "p",
+            "compact",
             {"agent_id": agent_id, "query": "compaction"},
-            lambda r: [
-                f"palace$ p --agent {agent_id}",
-                f"  capsule {(r.get('capsule') or {}).get('capsule_tokens', 0):,} tok → {agent_id}",
-            ],
+            lambda r: _format_compact_audit_lines(agent_id, r),
         )
 
     def action_open_crud_hub(self) -> None:
@@ -4039,6 +4064,8 @@ class ContextPalaceApp(App[None]):
                 lines.append(
                     f"  capsule {cap.get('capsule_tokens', 0):,} tok → {cap.get('target_agent_id', '')}"
                 )
+            if r.get("sidecar_path"):
+                lines.append(f"  sidecar {r['sidecar_path']} (queued for next turn)")
             return lines
 
         def submit(v: Dict[str, str]) -> None:
