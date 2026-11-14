@@ -456,6 +456,42 @@ def render_lake(
     return g.to_text()
 
 
+@dataclass
+class StratumSeg:
+    """One session-context layer drawn inside a well (see `session_xray.build_layers`)."""
+    key: str
+    label: str
+    tokens: int
+
+
+def allocate_strata_rows(segs: Sequence[StratumSeg], rows: int) -> List[Tuple[StratumSeg, int]]:
+    """Split `rows` among `segs` proportionally to tokens (largest remainder, >=1 row each when they fit).
+
+    When there are more layers than rows, the smallest layers are dropped. Result keeps the input order and
+    always sums to `rows` (when `segs` is non-empty and rows > 0)."""
+    segs = list(segs)
+    if rows <= 0 or not segs:
+        return []
+    if rows < len(segs):
+        keep = set(sorted(range(len(segs)), key=lambda i: -segs[i].tokens)[:rows])
+        segs = [sg for i, sg in enumerate(segs) if i in keep]
+    weights = [max(0, sg.tokens) for sg in segs]
+    if not sum(weights):
+        weights = [1] * len(segs)
+    total = sum(weights)
+    alloc = [1] * len(segs)
+    spare = rows - len(segs)
+    if spare > 0:
+        raw = [spare * w / total for w in weights]
+        base = [int(r) for r in raw]
+        left = spare - sum(base)
+        order = sorted(range(len(segs)), key=lambda i: -(raw[i] - base[i]))
+        for i in order[:left]:
+            base[i] += 1
+        alloc = [a + b for a, b in zip(alloc, base)]
+    return list(zip(segs, alloc))
+
+
 def _well_subtitle(wl: Well, max_len: int) -> str:
     """Format a compact well subtitle (`@host:tty · Model` or `Model`) within `max_len` chars."""
     mdl = wl.model_label or wl.model_id
@@ -488,6 +524,8 @@ def render_wells(
     target_key: Optional[str] = None,
     ghost: Optional[Block] = None,
     max_wells: int = 3,
+    strata: Optional[Dict[str, Sequence[StratumSeg]]] = None,
+    strata_loading: Optional[Set[str]] = None,
 ) -> Text:
     """Top wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
     warn = WARN[mode]
@@ -550,8 +588,24 @@ def render_wells(
             else:
                 g.fill(wx + 1, yy, inner_w, 1, _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         ctx_rows = rows_filled - n_inj
-        if ctx_rows >= 3:
-            g.put(wx + 2, floor_y - n_inj - (ctx_rows // 2), "session context"[: inner_w - 2],
+        segs = (strata or {}).get(wl.agent_id)
+        if segs and ctx_rows > 0:
+            # Layers stack bottom-up (capsule just above the injected blocks, turns on top). Cells keep the
+            # `well=` meta so a drop released over a stratum still lands on the window.
+            r0 = n_inj
+            for si, (sg, nrows) in enumerate(allocate_strata_rows(segs, ctx_rows)):
+                sm = _click_meta("click_stratum", wl.agent_id, sg.key, well=wl.agent_id, stratum=sg.key)
+                tint = _blend(ink16, bg, 0.28 + 0.14 * (si % 3))
+                for k in range(nrows):
+                    yy = floor_y - (r0 + k)
+                    g.fill(wx + 1, yy, inner_w, 1, _st(ink45, tint, meta=sm))
+                top_row = floor_y - (r0 + nrows - 1)
+                g.put(wx + 2, top_row, f"{sg.label} {fmt_tokens(sg.tokens)}"[: max(0, inner_w - 2)],
+                      _st(ink, tint, True, sm))
+                r0 += nrows
+        elif ctx_rows >= 3:
+            lbl = "loading strata…" if (strata_loading and wl.agent_id in strata_loading) else "session context"
+            g.put(wx + 2, floor_y - n_inj - (ctx_rows // 2), lbl[: inner_w - 2],
                   _st(ink45, _blend(ink16, bg, 0.35), meta=meta))
         # 80% compaction line
         ly = max(top_y + 1, min(floor_y, floor_y - int(inner_h * COMPACT_AT)))
@@ -580,10 +634,17 @@ def render_wells(
         filled = round(bar_w * min(1.0, wl.pct))
         g.put(wx, fy + 1, "━" * filled, _st(warn if wl.hot else ink, bg))
         g.put(wx + filled, fy + 1, "━" * (bar_w - filled), _st(ink16, bg))
+        xmeta = _click_meta("open_xray", wl.agent_id, well=wl.agent_id)
+        btn = " [v] X-RAY "
+        btn_x = wx + inner_w + 2 - len(btn)
+        left = " COMPACT NOW " if wl.hot else "( HEALTHY )"
+        room = btn_x >= wx + len(left) + 1
         if wl.hot:
-            g.put(wx, fy + 2, " COMPACT NOW ", _st(bg, ink, True))
-        else:
-            g.put(wx, fy + 2, "( HEALTHY )", _st(ink45, bg))
+            g.put(wx, fy + 2, left, _st(bg, ink, True))
+        elif room:
+            g.put(wx, fy + 2, left, _st(ink45, bg))
+        if room or not wl.hot:
+            g.put(max(wx, btn_x), fy + 2, btn, _st(ink, _blend(ink16, bg, 0.5), True, xmeta))
     if rest or hidden:
         n_rows = len(rest) + (1 if hidden else 0)
         oy = height - n_rows

@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+from time import monotonic as time_monotonic
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rich.console import Group
@@ -1736,6 +1737,7 @@ class BlocksScreen(Screen[None]):
         Binding("u", "undo_or_update", "Update", show=False),
         Binding("g", "open_graph", "Graph", show=False),
         Binding("l", "open_list_all", "List All", show=False),
+        Binding("v", "open_xray", "X-Ray", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
         Binding("shift+f10", "context_menu", "Menu", show=False),
         Binding(".", "context_menu", "Menu", show=False),
@@ -1762,6 +1764,10 @@ class BlocksScreen(Screen[None]):
         self._mouse_dragging = False
         self._peek_enabled = True
         self._last_button = 1
+        from context_palace.session_cache import SessionReportCache
+
+        self._xray_cache = SessionReportCache(lambda: self.tui.lake, post=lambda fn: self.app.call_from_thread(fn))
+        self._xray_keys: Dict[str, Tuple[Any, ...]] = {}
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -1834,6 +1840,79 @@ class BlocksScreen(Screen[None]):
             preferred = getattr(self.tui, "selected_agent_id", None)
             match = next((w.key for w in self.wells if w.agent_id == preferred), None)
             self.target_key = match or (self.wells[0].key if self.wells else None)
+        self._request_strata()
+
+    # ------------------------------------------------------------------ strata (session X-ray)
+    def _request_strata(self) -> None:
+        """Ask the background cache for the top full wells' session reports (never while dragging)."""
+        if not self.is_mounted or self.grabbed is not None or self._mouse_dragging:
+            return
+        for wl in self.wells[:3]:
+            if wl.used > 0:
+                self._xray_cache.request(wl.agent_id, lambda rep, a=wl.agent_id: self._on_report(a, rep))
+
+    def _on_report(self, agent_id: str, report: Dict[str, Any]) -> None:
+        from context_palace.session_xray import stale_key
+
+        key = stale_key(report)
+        if not self.is_mounted or self._xray_keys.get(agent_id) == key:
+            return
+        self._xray_keys[agent_id] = key
+        self.render_all()
+
+    def _strata_for(self, wells: Sequence[Any]) -> Tuple[Dict[str, List[Any]], set]:
+        from context_palace.blocks import StratumSeg
+
+        strata: Dict[str, List[Any]] = {}
+        loading: set = set()
+        for wl in wells[:3]:
+            layers = self._xray_cache.layers(wl.agent_id)
+            if layers is None:
+                if wl.used > 0:
+                    loading.add(wl.agent_id)
+                continue
+            segs = [StratumSeg(l.key, l.label, l.tokens) for l in layers if l.present and l.tokens > 0]
+            if segs:
+                strata[wl.agent_id] = segs
+        return strata, loading
+
+    def action_open_xray(self, agent_id: Optional[str] = None) -> None:
+        if agent_id is not None and self._last_button != 1:  # right-button Click still fires @click
+            return
+        self._open_xray(agent_id)
+
+    def action_click_stratum(self, agent_id: str, key: str) -> None:
+        if self._last_button != 1 or self._mouse_dragging:
+            return
+        if time_monotonic() < getattr(self, "_ignore_clicks_until", 0.0):
+            return
+        if self.grabbed is not None:
+            return
+        self._open_xray(agent_id, key)
+
+    def _open_xray(self, agent_id: Optional[str] = None, layer: str = "capsule") -> None:
+        from context_palace.session_xray_screen import SessionXRayScreen
+
+        wl = next((w for w in self.wells if w.agent_id == agent_id), None) if agent_id else self.target_well()
+        if wl is None:
+            self.tui.status_message = "Pick a target window first (1-9 / arrows)"
+            self.render_all()
+            return
+        self.target_key = wl.key
+        self._hide_peek()
+
+        def _done(result: Optional[str]) -> None:
+            if isinstance(result, str) and result.startswith("chat:"):
+                tid = int(result.split(":", 1)[1] or 0)
+                self.app.push_screen(SessionChatScreen(self.tui, wl.agent_id, focus_turn_id=tid))
+            self.render_all()
+
+        self.app.push_screen(
+            SessionXRayScreen(
+                self.tui, wl.agent_id, cache=self._xray_cache, initial_layer=layer, theme_mode=self.theme_name
+            ),
+            _done,
+        )
 
     def _collect_block_meta(self, lake: Any) -> Dict[str, Dict[str, Any]]:
         meta: Dict[str, Dict[str, Any]] = {}
@@ -1954,11 +2033,13 @@ class BlocksScreen(Screen[None]):
         ww, wh = self._win_size()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
         by_name = {b.name: b for b in all_blocks}
+        strata, strata_loading = self._strata_for(self.wells)
         if wh >= 22 and all_blocks:
             wells_txt = render_wells(
                 self.wells, by_name, ww, max(12, wh - 3),
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
+                strata=strata, strata_loading=strata_loading,
             )
             suggested = suggest_blocks_for_well(all_blocks, self.target_well(), cycle_offset=self.suggest_offset, limit=3)
             next_txt = render_next_strip(
@@ -1970,6 +2051,7 @@ class BlocksScreen(Screen[None]):
                 self.wells, by_name, ww, wh,
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
+                strata=strata, strata_loading=strata_loading,
             )
         self.query_one("#blocks-windows", Static).update(win_renderable)
         insp = self.query_one("#blocks-inspector")
@@ -2151,7 +2233,7 @@ class BlocksScreen(Screen[None]):
             if self.grabbed is not None
             else [
                 ("space", "Grab"), ("⏎", "Open"), ("s", "Summary"), ("i", "Inject"), ("1-9", "Target"),
-                ("p", "Pin"), ("z", "Compact"), ("Z", "Undo"), ("n", "Next"), ("f", "Filter"),
+                ("p", "Pin"), ("v", "X-Ray"), ("z", "Compact"), ("Z", "Undo"), ("n", "Next"), ("f", "Filter"),
                 ("o", "Sort"), ("t", "Time"), ("m", "Models"), ("k", "Theme"), ("b", "Palace"),
             ]
         )
@@ -2249,6 +2331,7 @@ class BlocksScreen(Screen[None]):
                 f"  injected '{res.get('short_topic', block.name)}'{sfx} into live window {well.agent_id}",
             ]
             self.notify(f"Injected {block.name}{sfx} → {well.agent_id}", timeout=3)
+            self._xray_cache.invalidate(well.agent_id)
         except Exception as exc:  # keep the screen alive on lake errors
             self.tui.status_message = f"Drop failed: {exc}"
         self.grabbed = None
@@ -2457,6 +2540,7 @@ class BlocksScreen(Screen[None]):
             agent_id = well.agent_id
         try:
             res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": agent_id})
+            self._xray_cache.invalidate(agent_id)
             if op == "compact_window":
                 self.sel_node_id = None
                 msg = (f"Fused {res['fused_count']} blocks -> {res['capsule']} "
@@ -2650,16 +2734,13 @@ class BlocksScreen(Screen[None]):
                 self.tui.execute_key_action(
                     "dnd", {"op": "remove_from_window", "node_id_or_name": b.name, "agent_id": wl.agent_id}
                 )
+                self._xray_cache.invalidate(wl.agent_id)
             except Exception as exc:
                 self.tui.status_message = f"Evict failed: {exc}"
             self.reload()
             self.render_all()
         elif aid == "xray":
-            if hasattr(self, "action_open_xray") and wl is not None:
-                self.action_open_xray(wl.agent_id)  # type: ignore[attr-defined]
-            else:
-                self.tui.status_message = "X-Ray not available yet"
-                self.render_all()
+            self._open_xray(wl.agent_id if wl is not None else None)
         elif aid == "compact":
             self.action_compact()
         elif aid == "undo":
@@ -2674,6 +2755,8 @@ class BlocksScreen(Screen[None]):
                     "dnd",
                     {"op": "window_to_window", "source_agent_id": wl.agent_id, "target_agent_id": dst.agent_id},
                 )
+                self._xray_cache.invalidate(wl.agent_id)
+                self._xray_cache.invalidate(dst.agent_id)
             except Exception as exc:
                 self.tui.status_message = f"Transplant failed: {exc}"
             self.reload()

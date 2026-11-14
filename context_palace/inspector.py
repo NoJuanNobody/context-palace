@@ -36,6 +36,9 @@ class InspectorContent:
     body: str = ""
     sections: List[Tuple[str, str]] = field(default_factory=list)
     hint: str = ""
+    quote: bool = True              # wrap the body in curly quotes (blocks) vs. plain text (X-ray layers)
+    body_limit: Optional[int] = None     # wrapped-line cap for the body (None = compact/full default)
+    section_limit: Optional[int] = None
 
 
 # --------------------------------------------------------------------------- adapters
@@ -109,6 +112,38 @@ def inspector_from_block_model(model: Any, compact: bool = True) -> InspectorCon
     )
 
 
+def inspector_from_session_layer(report: dict, layer: Any) -> InspectorContent:
+    """Content for one X-ray layer (`session_xray.Layer`) of an `inspect_session_context` report."""
+    from context_palace.session_xray import LAYER_BLURB, layer_text, split_utilisation
+
+    split = split_utilisation(report)
+    pct = split.get(layer.key, {}).get("fraction", 0.0) * 100
+    return InspectorContent(
+        kind=layer.key,
+        key=layer.key,
+        title=layer.label,
+        subtitle=f"~{fmt_tokens(layer.tokens)} tok · {pct:.1f}% of window · {layer.summary}",
+        glyph="▤",
+        kind_color_key="fact",
+        badges=[] if layer.present else ["empty"],
+        body=layer_text(report, layer.key),
+        sections=[("what is this", LAYER_BLURB.get(layer.key, ""))],
+        hint="↑↓ layer · pgup/pgdn scroll · y copy · esc close",
+        quote=False,
+        body_limit=400,
+        section_limit=4,
+    )
+
+
+def inspector_scroll_max(c: InspectorContent, width: int, height: int, border: bool = True) -> int:
+    """Largest useful `scroll` for `render_inspector(c, width, height, ...)`."""
+    inset = 2 if border else 0
+    rows = _rows(c, max(8, width - 2 * inset), False)
+    fixed = 3 + (1 if c.hint else 0)
+    mid_h = max(height, fixed + (2 if border else 0) + 1) - fixed - (2 if border else 0)
+    return max(0, len(rows) - mid_h)
+
+
 # --------------------------------------------------------------------------- layout + render
 def _crop(s: str, w: int) -> str:
     return s if len(s) <= w else s[: max(0, w - 1)] + "…"
@@ -118,8 +153,8 @@ def _rows(c: InspectorContent, tw: int, compact: bool) -> List[Tuple[str, str]]:
     """Scrollable middle rows as (style key, text)."""
     rows: List[Tuple[str, str]] = []
     if c.body:
-        body = f"“{c.body}”"
-        limit = _COMPACT_BODY_LINES if compact else _FULL_BODY_LINES
+        body = f"“{c.body}”" if c.quote else c.body
+        limit = c.body_limit if c.body_limit is not None else (_COMPACT_BODY_LINES if compact else _FULL_BODY_LINES)
         rows += [("body", ln) for ln in _wrap_lines(body.replace("\n", " ") if compact else body, tw, limit)]
     else:
         rows.append(("dim", "(no value)"))
@@ -127,7 +162,7 @@ def _rows(c: InspectorContent, tw: int, compact: bool) -> List[Tuple[str, str]]:
         for title, text in c.sections:
             rows.append(("sep", ""))
             rows.append(("head", title.upper()))
-            rows += [("dim", ln) for ln in _wrap_lines(text, tw, _SECTION_LINES)]
+            rows += [("dim", ln) for ln in _wrap_lines(text, tw, c.section_limit or _SECTION_LINES)]
     return rows
 
 
