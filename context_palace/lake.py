@@ -11,7 +11,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from context_palace.models import (
     AgentSession,
@@ -125,6 +125,17 @@ class ContextLake:
                 reason TEXT NOT NULL,
                 resolved_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_turns (
+                agent_id TEXT NOT NULL,
+                turn_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'assistant',
+                content TEXT NOT NULL,
+                timestamp REAL NOT NULL DEFAULT 0.0,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (agent_id, turn_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_turns_agent_turn ON chat_turns(agent_id, turn_id);
             """
         )
         self._conn.commit()
@@ -812,3 +823,195 @@ class ContextLake:
             "revisions": active_revisions,
             "edges": active_edges,
         }
+
+    # -------------------------------------------------------------------------
+    # Surrounding Chat Log & Session Turn Storage
+    # -------------------------------------------------------------------------
+
+    def record_chat_turns(self, agent_id: str, turns: Sequence[Dict[str, Any]]) -> int:
+        """
+        Persist secret-scrubbed conversational turns (`chat_turns`) for `agent_id`
+        so inspecting any BeliefRevision or ConceptNode can show surrounding chat context.
+        """
+        if not agent_id or not turns:
+            return 0
+
+        stored = 0
+        now_ts = time.time()
+        for idx, item in enumerate(turns, start=1):
+            if not isinstance(item, dict):
+                continue
+            raw_content = str(item.get("content") or item.get("text") or item.get("message") or "").strip()
+            if not raw_content:
+                continue
+            cleaned = scrub_text(raw_content).strip()
+            if not cleaned:
+                continue
+            raw_tid = item.get("turn_id")
+            if raw_tid is None:
+                raw_tid = item.get("step_index")
+            try:
+                turn_id = int(raw_tid) if raw_tid is not None and int(raw_tid) > 0 else idx
+            except (TypeError, ValueError):
+                turn_id = idx
+            role = str(item.get("role") or "assistant").strip().lower()[:32] or "assistant"
+            raw_ts = item.get("timestamp")
+            try:
+                ts = float(raw_ts) if raw_ts is not None else now_ts
+            except (TypeError, ValueError):
+                ts = now_ts
+            meta_raw = {
+                k: v
+                for k, v in item.items()
+                if k not in ("turn_id", "step_index", "role", "content", "text", "message", "timestamp")
+            }
+            meta_json = json.dumps(scrub_metadata(meta_raw) if meta_raw else {})
+            self._conn.execute(
+                """
+                INSERT INTO chat_turns (agent_id, turn_id, role, content, timestamp, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+                    role = excluded.role,
+                    content = excluded.content,
+                    timestamp = excluded.timestamp,
+                    metadata_json = excluded.metadata_json
+                """,
+                (agent_id, turn_id, role, cleaned, ts, meta_json),
+            )
+            stored += 1
+
+        if stored:
+            self._conn.commit()
+        return stored
+
+    @staticmethod
+    def _row_to_chat_turn(row: sqlite3.Row) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {}
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+        except Exception:
+            meta = {}
+        return {
+            "agent_id": row["agent_id"],
+            "turn_id": int(row["turn_id"]),
+            "role": row["role"],
+            "content": row["content"],
+            "timestamp": float(row["timestamp"]),
+            "step_type": str(meta.get("step_type") or ""),
+            "metadata": meta,
+        }
+
+    def get_turn_context(self, agent_id: str, turn_id: int, window: int = 2) -> List[Dict[str, Any]]:
+        """Return up to `window` turns before and after `turn_id` for `agent_id`, sorted ascending."""
+        if not agent_id:
+            return []
+        w = max(0, int(window))
+        tid = int(turn_id or 0)
+        if tid <= 0:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chat_turns
+                WHERE agent_id = ?
+                ORDER BY turn_id DESC
+                LIMIT ?
+                """,
+                (agent_id, w * 2 + 1),
+            ).fetchall()
+            return [self._row_to_chat_turn(r) for r in reversed(rows)]
+
+        before_rows = self._conn.execute(
+            """
+            SELECT * FROM chat_turns
+            WHERE agent_id = ? AND turn_id <= ?
+            ORDER BY turn_id DESC
+            LIMIT ?
+            """,
+            (agent_id, tid, w + 1),
+        ).fetchall()
+        after_rows = self._conn.execute(
+            """
+            SELECT * FROM chat_turns
+            WHERE agent_id = ? AND turn_id > ?
+            ORDER BY turn_id ASC
+            LIMIT ?
+            """,
+            (agent_id, tid, w),
+        ).fetchall()
+        merged = list(reversed(before_rows)) + list(after_rows)
+        return [self._row_to_chat_turn(r) for r in merged]
+
+    def list_chat_turns(self, agent_id: str, after_turn: int = 0, limit: int = 200) -> List[Dict[str, Any]]:
+        """List stored conversational turns for `agent_id` ordered ascending by `turn_id`."""
+        if not agent_id:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM chat_turns
+            WHERE agent_id = ? AND turn_id > ?
+            ORDER BY turn_id ASC
+            LIMIT ?
+            """,
+            (agent_id, max(0, int(after_turn)), max(1, int(limit))),
+        ).fetchall()
+        return [self._row_to_chat_turn(r) for r in rows]
+
+    def list_turn_concepts(self, agent_id: str) -> Dict[int, List[str]]:
+        """Map `turn_id -> [canonical_name, ...]` for concepts revised by `agent_id`."""
+        if not agent_id:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT r.turn_id, n.canonical_name
+            FROM belief_revisions r
+            JOIN concept_nodes n ON r.node_id = n.node_id
+            WHERE r.source_agent_id = ? AND n.tombstoned = 0
+            ORDER BY r.turn_id ASC, r.rowid ASC
+            """,
+            (agent_id,),
+        ).fetchall()
+        mapping: Dict[int, List[str]] = {}
+        for row in rows:
+            tid = int(row["turn_id"])
+            cname = str(row["canonical_name"])
+            bucket = mapping.setdefault(tid, [])
+            if cname not in bucket:
+                bucket.append(cname)
+        return mapping
+
+    def list_agent_turn_revisions(
+        self, agent_id: str, around_turn: int = 0, window: int = 4
+    ) -> List[Dict[str, Any]]:
+        """
+        Return nearby `belief_revisions` authored by `agent_id` as labeled `memory` trajectory
+        entries when raw chat turns or transcript files are unavailable.
+        """
+        if not agent_id:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT r.turn_id, r.value, r.valid_from, n.canonical_name
+            FROM belief_revisions r
+            JOIN concept_nodes n ON r.node_id = n.node_id
+            WHERE r.source_agent_id = ? AND n.tombstoned = 0
+            ORDER BY r.turn_id ASC, r.rowid ASC
+            """,
+            (agent_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        entries = [
+            {
+                "turn_id": int(r["turn_id"]),
+                "role": "memory",
+                "content": scrub_text(f"[{r['canonical_name']}] {r['value']}"),
+                "timestamp": float(r["valid_from"]),
+                "step_type": "belief_revision",
+            }
+            for r in rows
+        ]
+        if around_turn > 0 and len(entries) > window * 2 + 1:
+            focus_i = min(range(len(entries)), key=lambda i: abs(entries[i]["turn_id"] - int(around_turn)))
+            lo = max(0, focus_i - window)
+            hi = min(len(entries), focus_i + window + 1)
+            return entries[lo:hi]
+        return entries

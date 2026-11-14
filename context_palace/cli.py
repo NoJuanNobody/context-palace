@@ -1299,62 +1299,38 @@ def main(argv: Optional[List[str]] = None) -> int:
             limit=args.limit,
         )
         ingested_concepts = 0
+        from context_palace.transcript_context import parse_transcript_turns
+
         for sess in sessions:
             prior = lake.get_agent_session(sess.agent_id) if hasattr(lake, "get_agent_session") else None
-            if args.ingest and extractor is not None and sess.transcript_path:
-                sess.last_processed_turn = prior.last_processed_turn if prior is not None else 0
-                if hasattr(extractor, "ingest_turns"):
-                    turns_list: List[Dict[str, Any]] = []
-                    try:
-                        with open(sess.transcript_path, "r", encoding="utf-8", errors="replace") as fh:
-                            for idx, raw_line in enumerate(fh, start=1):
-                                raw_line = raw_line.strip()
-                                if not raw_line:
-                                    continue
-                                try:
-                                    obj = json.loads(raw_line)
-                                    if isinstance(obj, dict):
-                                        step_type = str(obj.get("type") or "")
-                                        if step_type and step_type not in ("USER_INPUT", "PLANNER_RESPONSE", ""):
-                                            continue
-                                        content_val = (
-                                            obj.get("content")
-                                            or (obj.get("message", {}).get("content") if isinstance(obj.get("message"), dict) else None)
-                                            or ""
-                                        )
-                                        if isinstance(content_val, list):
-                                            content_val = " ".join(
-                                                str(part.get("text", "")) if isinstance(part, dict) else str(part)
-                                                for part in content_val
-                                            )
-                                        if content_val and len(str(content_val)) <= 6000:
-                                            turns_list.append(
-                                                {
-                                                    "turn_id": idx,
-                                                    "role": obj.get("source") or obj.get("type") or "agent_turn",
-                                                    "content": str(content_val),
-                                                }
-                                            )
-                                except Exception:
-                                    continue
-                    except OSError:
-                        turns_list = []
-                    if turns_list:
-                        res = extractor.ingest_turns(lake=lake, session=sess, turns=turns_list)
-                        if isinstance(res, dict):
-                            ingested_concepts += int(res.get("created_nodes", 0)) + int(
-                                res.get("merged_nodes", 0)
-                            )
-                elif hasattr(extractor, "ingest_session_into_lake"):
-                    res = _call_compatible(
-                        extractor.ingest_session_into_lake,
-                        session=sess,
-                        lake=lake,
-                    )
-                    if isinstance(res, dict):
-                        ingested_concepts += int(res.get("concepts_created", 0)) + int(
-                            res.get("concepts_updated", 0)
+            if sess.transcript_path:
+                parsed_turns = parse_transcript_turns(sess.transcript_path)
+                if args.ingest and extractor is not None:
+                    sess.last_processed_turn = prior.last_processed_turn if prior is not None else 0
+                    if hasattr(extractor, "ingest_turns"):
+                        turns_list: List[Dict[str, Any]] = [
+                            {**t, "content": str(t.get("content") or "")[:6000]}
+                            for t in parsed_turns
+                            if t.get("content")
+                        ]
+                        if turns_list:
+                            res = extractor.ingest_turns(lake=lake, session=sess, turns=turns_list)
+                            if isinstance(res, dict):
+                                ingested_concepts += int(res.get("created_nodes", 0)) + int(
+                                    res.get("merged_nodes", 0)
+                                )
+                    elif hasattr(extractor, "ingest_session_into_lake"):
+                        res = _call_compatible(
+                            extractor.ingest_session_into_lake,
+                            session=sess,
+                            lake=lake,
                         )
+                        if isinstance(res, dict):
+                            ingested_concepts += int(res.get("concepts_created", 0)) + int(
+                                res.get("concepts_updated", 0)
+                            )
+                elif parsed_turns and hasattr(lake, "record_chat_turns"):
+                    lake.record_chat_turns(sess.agent_id, parsed_turns[-300:])
             if hasattr(lake, "upsert_agent_session"):
                 lake.upsert_agent_session(sess)
         print(

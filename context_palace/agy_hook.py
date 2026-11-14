@@ -159,38 +159,21 @@ def handle_agy_hook_payload(
         # Update live session token/turn telemetry; only run regex concept ingestion when explicitly requested
         # (or on non-brain test transcripts), preventing chat summary bullets from polluting the live lake.
         if transcript_path and os.path.exists(str(transcript_path)):
+            from context_palace.transcript_context import parse_transcript_turns
+
             tp_parts = Path(str(transcript_path)).parts
             should_ingest_concepts = bool(payload.get("ingestConcepts")) or ("brain" not in tp_parts)
-            if should_ingest_concepts:
-                turns_list: List[Dict[str, Any]] = []
-                try:
-                    with open(str(transcript_path), "r", encoding="utf-8", errors="replace") as fh:
-                        for idx, raw_line in enumerate(fh, start=1):
-                            raw_line = raw_line.strip()
-                            if not raw_line:
-                                continue
-                            try:
-                                obj = json.loads(raw_line)
-                                if isinstance(obj, dict):
-                                    step_type = str(obj.get("type") or "")
-                                    if step_type and step_type not in ("USER_INPUT", "PLANNER_RESPONSE", ""):
-                                        continue
-                                    content_val = obj.get("content") or ""
-                                    if content_val and len(str(content_val)) <= 6000:
-                                        turns_list.append(
-                                            {
-                                                "turn_id": idx,
-                                                "role": obj.get("source") or step_type or "agent_turn",
-                                                "content": str(content_val),
-                                            }
-                                        )
-                            except Exception:
-                                continue
-                except OSError:
-                    turns_list = []
-
+            parsed_turns = parse_transcript_turns(str(transcript_path))
+            if should_ingest_concepts and parsed_turns:
+                turns_list = [
+                    {**t, "content": str(t.get("content") or "")[:6000]}
+                    for t in parsed_turns
+                    if t.get("content")
+                ]
                 if turns_list:
                     extractor.ingest_turns(lake=lake, session=session, turns=turns_list)
+            elif parsed_turns and not is_headless_subagent and hasattr(lake, "record_chat_turns"):
+                lake.record_chat_turns(session.agent_id, parsed_turns[-300:])
 
             if not is_headless_subagent:
                 if "brain" in tp_parts:

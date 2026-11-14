@@ -702,6 +702,8 @@ class IncrementalDeltaExtractor:
         max_turn_index = session.last_processed_turn
         added_tokens = 0
 
+        buffered_turns: List[Dict[str, Any]] = []
+
         for idx, turn in enumerate(turns):
             turn_index = int(turn.get("turn_id") or turn.get("step_index") or (idx + 1))
             if turn_index <= session.last_processed_turn:
@@ -713,6 +715,18 @@ class IncrementalDeltaExtractor:
                 max_turn_index = turn_index
 
             text = scrub_text(str(turn.get("content") or turn.get("text") or turn.get("message") or ""))
+            if text.strip():
+                buffered_turns.append(
+                    {
+                        "turn_id": turn_index,
+                        "role": str(turn.get("role") or turn.get("speaker") or "assistant"),
+                        "content": text,
+                        "timestamp": turn.get("timestamp")
+                        if turn.get("timestamp") is not None
+                        else (base_ts + idx * 0.001),
+                        "step_type": str(turn.get("step_type") or ""),
+                    }
+                )
             added_tokens += estimate_tokens(text)
 
             turn_ts = float(turn.get("timestamp") or (base_ts + idx * 0.001))
@@ -858,6 +872,9 @@ class IncrementalDeltaExtractor:
             session.updated_at = base_ts
             if hasattr(lake, "upsert_agent_session"):
                 lake.upsert_agent_session(session)
+
+        if buffered_turns and hasattr(lake, "record_chat_turns"):
+            lake.record_chat_turns(session.agent_id, buffered_turns)
 
         return {
             "processed_turns": processed_turns,

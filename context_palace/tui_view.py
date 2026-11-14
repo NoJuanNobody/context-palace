@@ -204,6 +204,8 @@ class DashboardData:
     last_capsule: Optional[Dict[str, Any]] = None
     last_output: List[str] = field(default_factory=list)
     chat_history: List[Dict[str, Any]] = field(default_factory=list)
+    selected_chat_context: List[Dict[str, Any]] = field(default_factory=list)
+    selected_chat_source: str = ""
     frontend: str = "rich"
     size: Optional[Tuple[int, int]] = None
     theme_mode: str = "dark"
@@ -676,9 +678,12 @@ def collect_graph_rows(
     data: DashboardData, max_roots: int = 8, max_children: int = 4, max_grandchildren: int = 2
 ) -> List[GraphRow]:
     from context_palace.summarizer import summarize_concept
+    from context_palace.blocks import KINDS, kind_for
 
     nodes = data.nodes
     by_id = data.node_by_id
+    conflicted_ids = {getattr(ev, "node_id", "") for ev in getattr(data, "conflicts", []) if getattr(ev, "node_id", "")}
+    _kind_rank = {k: idx for idx, k in enumerate(KINDS)}
     out_edges: Dict[str, List[Any]] = {}
     for e in data.edges:
         out_edges.setdefault(e.source_id, []).append(e)
@@ -698,6 +703,19 @@ def collect_graph_rows(
         roots = sorted(
             nodes,
             key=lambda n: (str(getattr(n, "category", "")), not bool(n.pinned), -float(getattr(n, "updated_at", 0.0))),
+        )[:max_roots]
+    elif sort_mode == "color":
+        roots = sorted(
+            nodes,
+            key=lambda n: (
+                _kind_rank.get(
+                    kind_for(getattr(n, "category", ""), n.node_id in conflicted_ids),
+                    len(KINDS),
+                ),
+                not bool(n.pinned),
+                -float(getattr(n, "updated_at", 0.0)),
+                n.canonical_name,
+            ),
         )[:max_roots]
     else:
         roots = sorted(
@@ -799,6 +817,7 @@ def build_graph_pane(data: DashboardData, max_roots: int = 8) -> Group:
         ("recent", "2. Latest Updated"),
         ("session", "3. By Session/Agent"),
         ("category", "4. ▲ By Category"),
+        ("color", "5. ◆ By Color"),
     )
     active_sort = getattr(data, "graph_sort_order", "pinned_recent")
     for idx_s, (s_key, s_lbl) in enumerate(sort_options):
@@ -932,7 +951,12 @@ def build_graph_pane(data: DashboardData, max_roots: int = 8) -> Group:
 # AUDIT & SELECTED NODE EXPLANATION
 # ---------------------------------------------------------------------------
 def build_audit_pane(data: DashboardData, max_events: int = 3, max_chat_turns: int = 2) -> Group:
-    from context_palace.summarizer import explain_concept_node, get_session_topic_summary, summarize_concept
+    from context_palace.summarizer import (
+        clean_sentence_preview,
+        explain_concept_node,
+        get_session_topic_summary,
+        summarize_concept,
+    )
 
     th = get_theme(data.theme_mode)
     by_id = data.node_by_id
@@ -967,24 +991,44 @@ def build_audit_pane(data: DashboardData, max_events: int = 3, max_chat_turns: i
             edges=node_edges,
             node_by_id=by_id,
         )
+        what_body = exp["what_it_is"]
+        if len(what_body) > 1600:
+            what_body = what_body[:1590].rstrip() + "… [click title to read full]"
         exp_lines: List[RenderableType] = [
             Text(
                 f"SELECTED NODE EXPLANATION  ·  {exp['shape']} {exp['title']} ({s_cname})",
                 style=_click(th.s_strong, "open_concept_crud", s_cname),
             ),
-            Text(f"• What this represents: {exp['what_it_is']}", style=th.s_ink, overflow="fold"),
+            Text(f"• What this represents:\n{what_body}", style=th.s_ink, overflow="fold"),
             Text(f"• Why it matters:       {exp['why_it_matters']}", style=th.s_60, overflow="fold"),
             Text(f"• Origin & Graph Links: {exp['origin']}  ·  {exp['connections']}", style=th.s_45, overflow="fold"),
         ]
+        if data.selected_chat_context:
+            src_lbl = f" ({data.selected_chat_source})" if data.selected_chat_source else ""
+            exp_lines.append(Text(f"• Chat log around turn{src_lbl}:", style=th.s_60))
+            for ct in data.selected_chat_context[-4:]:
+                role_s = str(ct.get("role", "")).lower()
+                rb = "YOU" if role_s in ("user", "human", "operator") else ("MEM" if role_s == "memory" else "AGT")
+                mk = "▸" if ct.get("is_target") else " "
+                msg = clean_sentence_preview(str(ct.get("content", "")), max_len=96)
+                exp_lines.append(
+                    Text(
+                        f"  {mk} {rb} t{ct.get('turn_id', '?')}: {msg}",
+                        style=_click(th.s_strong if ct.get("is_target") else th.s_45, "open_chat_log", s_cname),
+                    )
+                )
         act_bar = Text("  ")
         act_bar.append("[ + Update in Plain English ]", style=_click(th.s_pill_on, "nl_edit_node", s_cname))
         act_bar.append("   ", style=th.s_28)
         act_bar.append("[ ✎ Pre-Populated Form ]", style=_click(th.s_strong, "open_concept_crud", s_cname))
-        act_bar.append("   ", style=th.s_28)
-        act_bar.append("[ ★ Toggle Pin ]", style=_click(th.s_ink, "quick_toggle_pin", s_cname))
-        act_bar.append("   ", style=th.s_28)
-        act_bar.append("[ × Delete ]", style=_click(th.s_45, "quick_delete_concept", s_cname))
         exp_lines.append(act_bar)
+        act_bar2 = Text("  ")
+        act_bar2.append("[ 🗒 Chat Log ]", style=_click(th.s_strong, "open_chat_log", s_cname))
+        act_bar2.append("   ", style=th.s_28)
+        act_bar2.append("[ ★ Toggle Pin ]", style=_click(th.s_ink, "quick_toggle_pin", s_cname))
+        act_bar2.append("   ", style=th.s_28)
+        act_bar2.append("[ × Delete ]", style=_click(th.s_45, "quick_delete_concept", s_cname))
+        exp_lines.append(act_bar2)
         lines.append(
             Panel(
                 Group(*exp_lines),

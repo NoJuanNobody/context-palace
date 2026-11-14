@@ -39,6 +39,7 @@ from context_palace.blocks import (
 )
 from context_palace.secrets import format_secret_block_line, parse_secret_block_value, scrub_text
 from context_palace.summarizer import summarize_concept
+from context_palace.transcript_context import ChatTurnContext, resolve_surrounding_chat
 
 OK_COLOR: Dict[str, str] = {"light": "#2f7a57", "dark": "#5fbf92"}
 DETAIL_TABS: Tuple[str, ...] = ("1 Context", "2 Trajectories", "3 Revisions", "4 Relations")
@@ -76,6 +77,8 @@ class DetailEvent:
     valid_to: Optional[float] = None
     superseded_by: Optional[str] = None
     extracted: List[Tuple[str, str, str]] = field(default_factory=list)
+    chat_context: List[ChatTurnContext] = field(default_factory=list)
+    chat_source: str = "none"
 
 
 @dataclass
@@ -150,6 +153,8 @@ class BlockDetailModel:
     mode_label: str = "LIVE"
     as_of: Optional[float] = None
     capsule_preview: str = ""
+    active_chat_context: List[ChatTurnContext] = field(default_factory=list)
+    active_chat_source: str = "none"
 
 
 # --------------------------------------------------------------------------- helpers
@@ -402,6 +407,20 @@ def build_detail_model(
 
     active_rev = next((ev for ev in reversed(revisions) if ev.valid_to is None), revisions[-1])
     active_idx = revisions.index(active_rev)
+
+    # Resolve +/-2 turns of surrounding conversational chat context (cached per agent+turn)
+    chat_cache: Dict[Tuple[str, int, str], Tuple[List[ChatTurnContext], str]] = {}
+    for ev in revisions:
+        ckey = (ev.agent_id, ev.turn_id, ev.value[:80])
+        if ckey not in chat_cache:
+            chat_cache[ckey] = resolve_surrounding_chat(
+                lake=lake,
+                agent_id=ev.agent_id,
+                turn_id=ev.turn_id,
+                value_hint=ev.value,
+                window=2,
+            )
+        ev.chat_context, ev.chat_source = chat_cache[ckey]
     if active_idx > 0:
         prev = revisions[active_idx - 1]
         prev_sn = prev.value.replace("\n", " ").strip()
@@ -536,6 +555,8 @@ def build_detail_model(
         mode_label=mode_label,
         as_of=as_of,
         capsule_preview=scrub_text(capsule_preview or ""),
+        active_chat_context=list(active_rev.chat_context),
+        active_chat_source=active_rev.chat_source,
     )
 
 
@@ -775,7 +796,12 @@ def _draw_tab_trajectories(
     # Split vertically between lanes + convergence banner + bottom TURN/RELATIONS cards
     stacked = rw < 82
     min_bottom = 10 if stacked else 8
-    bottom_h = max(min_bottom, min(14, (avail_h - 6) // 2 + (3 if stacked else 2)))
+    if avail_h >= 28:
+        needed_lanes_h = max(4, min(len(lanes), 3) * 4)
+        max_bottom_h = max(min_bottom, avail_h - needed_lanes_h - 3)
+        bottom_h = min(18 if not stacked else 19, max_bottom_h)
+    else:
+        bottom_h = max(min_bottom, min(14, (avail_h - 6) // 2 + (3 if stacked else 2)))
     lanes_h = max(4, avail_h - bottom_h - 3)
     max_lanes = max(1, lanes_h // 4)
 
@@ -856,48 +882,29 @@ def _draw_tab_trajectories(
 
     # Render TURN excerpt box
     tx0, ty0, tw0, th0 = turn_box
+    turn_src = (
+        f" · {len(cur_ev.chat_context)} chat turns"
+        if cur_ev and cur_ev.chat_context
+        else ""
+    )
     turn_title = (
-        f"TURN {cur_ev.turn_id} · {cur_lane.display_name} · {cur_ev.verb}"
+        f"TURN {cur_ev.turn_id} · {cur_lane.display_name} · {cur_ev.verb}{turn_src}"
         if cur_ev and cur_lane
         else "TURN · (none)"
     )
     _draw_box(g, tx0, ty0, tw0, th0, ink45, bg, title=turn_title, title_col=ink)
     if cur_ev is not None:
-        inner_tw = max(10, tw0 - 4)
-        compact_card = th0 <= 7
-        qy = ty0 + (1 if compact_card else 2)
-        quote_max = max(1, th0 - (4 if compact_card else 6))
-        quote = f"“{cur_ev.value}”" if cur_ev.value else "(empty revision value)"
-        for ql in _wrap_lines(quote, inner_tw, max_lines=quote_max):
-            if qy >= ty0 + th0 - (2 if compact_card else 4):
-                break
-            g.put(tx0 + 2, qy, ql[:inner_tw], _st(ink, bg))
-            qy += 1
-        if not compact_card:
-            qy += 1
-        if qy < ty0 + th0 - 2 and cur_ev.extracted:
-            k0, name0, tag0 = cur_ev.extracted[0]
-            g.put(tx0 + 2, qy, "extracted → ", _st(ink45, bg))
-            g.put(tx0 + 14, qy, GLYPH.get(k0, "◆"), _st(colors.get(k0, colors["belief"])[4], bg, True))
-            rest0 = f" {name0}  {tag0}"
-            g.put(tx0 + 15, qy, rest0[: max(0, inner_tw - 13)], _st(ink45, bg))
-            qy += 1
-        if qy < ty0 + th0 - 2 and len(cur_ev.extracted) > 1:
-            k1, name1, tag1 = cur_ev.extracted[1]
-            g.put(tx0 + 12, qy, "→ ", _st(ink45, bg))
-            g.put(tx0 + 14, qy, GLYPH.get(k1, "◆"), _st(colors.get(k1, colors["belief"])[4], bg, True))
-            rest1 = f" {name1}  {tag1}"
-            g.put(tx0 + 15, qy, rest1[: max(0, inner_tw - 13)], _st(ink45, bg))
+        _draw_turn_chat_excerpt(g, tx0, ty0, tw0, th0, cur_ev, m, mode, bg, ink, ink45, ink16)
 
     act_y = ty0 + th0 - 2
     if act_y > ty0 + 1:
         open_meta = _click_meta("open_session")
         grab_meta = _click_meta("grab_turn")
         g.put(tx0 + 2, act_y, "[⏎]", _st(ink, bg, True, open_meta))
-        g.put(tx0 + 6, act_y, "open session", _st(ink, bg, False, open_meta))
+        g.put(tx0 + 6, act_y, "open chat log", _st(ink, bg, False, open_meta))
         if tw0 >= 38:
-            g.put(tx0 + 21, act_y, "[space]", _st(ink, bg, True, grab_meta))
-            g.put(tx0 + 29, act_y, "grab turn as block"[: max(0, tw0 - 31)], _st(ink, bg, False, grab_meta))
+            g.put(tx0 + 22, act_y, "[space]", _st(ink, bg, True, grab_meta))
+            g.put(tx0 + 30, act_y, "grab turn as block"[: max(0, tw0 - 32)], _st(ink, bg, False, grab_meta))
 
     # Render RELATIONS · 1-hop box
     rx0, ry0, rw0, rh0 = rel_box
@@ -931,6 +938,124 @@ def _draw_tab_trajectories(
                 ry += step
 
 
+def _turn_role_badge(role: str) -> str:
+    r = (role or "").strip().lower()
+    if r in ("user", "human", "operator"):
+        return "YOU"
+    if r == "memory":
+        return "MEM"
+    return "AGT"
+
+
+def _select_visible_chat_turns(
+    turns: Sequence[ChatTurnContext],
+    max_items: int,
+) -> List[ChatTurnContext]:
+    if not turns or max_items <= 0:
+        return []
+    if len(turns) <= max_items:
+        return list(turns)
+    tidx = next((i for i, c in enumerate(turns) if c.is_target), len(turns) - 1)
+    half = max_items // 2
+    lo = max(0, min(len(turns) - max_items, tidx - half))
+    return list(turns[lo : lo + max_items])
+
+
+def _draw_turn_chat_excerpt(
+    g: CellGrid,
+    tx0: int,
+    ty0: int,
+    tw0: int,
+    th0: int,
+    cur_ev: DetailEvent,
+    m: BlockDetailModel,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+) -> None:
+    colors = KIND_COLORS[mode]
+    inner_tw = max(10, tw0 - 4)
+    compact_card = th0 <= 7
+    act_y = ty0 + th0 - 2
+    ext_rows = 0 if compact_card else (2 if len(cur_ev.extracted) > 1 else (1 if cur_ev.extracted else 0))
+    quote_bot = act_y - ext_rows - (0 if compact_card else 1)
+    qy = ty0 + (1 if compact_card else 2)
+    avail_rows = max(1, quote_bot - qy)
+    target_bg = _blend(ink16, bg, 0.40)
+
+    if cur_ev.chat_context:
+        max_turns = 1 if avail_rows <= 2 else (3 if avail_rows <= 6 else 5)
+        shown = _select_visible_chat_turns(cur_ev.chat_context, max_turns)
+        non_target_cap = 1 if avail_rows <= (len(shown) * 2) else 2
+        other_rows_est = sum(1 for c in shown if not c.is_target)
+        target_cap = max(2, avail_rows - other_rows_est * non_target_cap)
+
+        for ctx_turn in shown:
+            if qy >= quote_bot:
+                break
+            rb = _turn_role_badge(ctx_turn.role)
+            mark = "▸" if ctx_turn.is_target else " "
+            prefix = f"{mark} {rb} t{ctx_turn.turn_id}: "
+            body_txt = " ".join(ctx_turn.content.splitlines()).strip()
+            line_limit = target_cap if ctx_turn.is_target else non_target_cap
+            wrapped = _wrap_lines(
+                body_txt,
+                max(8, inner_tw - len(prefix)),
+                max_lines=max(1, min(line_limit, quote_bot - qy)),
+            )
+            row_bg = target_bg if ctx_turn.is_target else bg
+            accent = colors.get(cur_ev.kind, colors["belief"])[4]
+            for li_w, wl_txt in enumerate(wrapped):
+                if qy >= quote_bot:
+                    break
+                if ctx_turn.is_target:
+                    g.fill(tx0 + 1, qy, tw0 - 2, 1, _st(ink, row_bg))
+                lbl = prefix if li_w == 0 else (" " * len(prefix))
+                g.put(
+                    tx0 + 2,
+                    qy,
+                    lbl[:inner_tw],
+                    _st(accent if ctx_turn.is_target else ink45, row_bg, ctx_turn.is_target),
+                )
+                g.put(
+                    tx0 + 2 + len(lbl),
+                    qy,
+                    wl_txt[: max(0, inner_tw - len(lbl))],
+                    _st(ink if ctx_turn.is_target else ink45, row_bg, ctx_turn.is_target),
+                )
+                qy += 1
+    else:
+        quote_max = max(1, avail_rows - (1 if len(m.revisions) > 1 and avail_rows >= 3 else 0))
+        quote = f"“{cur_ev.value}”" if cur_ev.value else "(empty revision value)"
+        for ql in _wrap_lines(quote, inner_tw, max_lines=quote_max):
+            if qy >= quote_bot:
+                break
+            g.put(tx0 + 2, qy, ql[:inner_tw], _st(ink, bg))
+            qy += 1
+        if qy < quote_bot and cur_ev.rev_num > 1 and len(m.revisions) > 1:
+            prev_ev = next((r for r in reversed(m.revisions) if r.rev_num < cur_ev.rev_num), None)
+            if prev_ev is not None:
+                prev_txt = f"prev t{prev_ev.turn_id} ({prev_ev.agent_id}): “{' '.join(prev_ev.value.split())}”"
+                g.put(tx0 + 2, qy, prev_txt[:inner_tw], _st(ink45, bg))
+                qy += 1
+
+    ext_y = act_y - ext_rows
+    if not compact_card and cur_ev.extracted and ext_y > ty0 + 1:
+        k0, name0, tag0 = cur_ev.extracted[0]
+        g.put(tx0 + 2, ext_y, "extracted → ", _st(ink45, bg))
+        g.put(tx0 + 14, ext_y, GLYPH.get(k0, "◆"), _st(colors.get(k0, colors["belief"])[4], bg, True))
+        rest0 = f" {name0}  {tag0}"
+        g.put(tx0 + 15, ext_y, rest0[: max(0, inner_tw - 13)], _st(ink45, bg))
+        if len(cur_ev.extracted) > 1 and ext_y + 1 < act_y:
+            k1, name1, tag1 = cur_ev.extracted[1]
+            g.put(tx0 + 12, ext_y + 1, "→ ", _st(ink45, bg))
+            g.put(tx0 + 14, ext_y + 1, GLYPH.get(k1, "◆"), _st(colors.get(k1, colors["belief"])[4], bg, True))
+            rest1 = f" {name1}  {tag1}"
+            g.put(tx0 + 15, ext_y + 1, rest1[: max(0, inner_tw - 13)], _st(ink45, bg))
+
+
 def _draw_tab_context(
     g: CellGrid,
     m: BlockDetailModel,
@@ -946,6 +1071,9 @@ def _draw_tab_context(
 ) -> None:
     colors = KIND_COLORS[mode]
     ok_col = OK_COLOR[mode]
+    compact_tab = (bot_y - top_y) <= 22
+    reserve_caps = (3 if compact_tab else 4) if m.capsule_preview else 0
+    safe_bot = max(top_y + 4, bot_y - reserve_caps)
     yy = top_y
 
     g.put(rx, yy, "CONTEXT & TOKEN FOOTPRINT", _st(ink, bg, True))
@@ -960,40 +1088,74 @@ def _draw_tab_context(
     )
     yy += 2
 
-    g.put(rx, yy, "PLAIN-ENGLISH SUMMARY", _st(ink, bg, True))
-    yy += 1
-    for sl in _wrap_lines(f"{m.short_topic}: {m.plain_english}", rw, max_lines=3):
-        if yy >= bot_y:
-            return
-        g.put(rx, yy, sl[:rw], _st(ink, bg))
+    if yy + 1 < safe_bot:
+        g.put(rx, yy, "PLAIN-ENGLISH SUMMARY", _st(ink, bg, True))
         yy += 1
-    yy += 1
+        for sl in _wrap_lines(f"{m.short_topic}: {m.plain_english}", rw, max_lines=2 if compact_tab else 3):
+            if yy >= safe_bot:
+                break
+            g.put(rx, yy, sl[:rw], _st(ink, bg))
+            yy += 1
+        yy += 1
 
-    g.put(rx, yy, "ACTIVE BELIEF (UNTRUNCATED, SECRET-SCRUBBED)", _st(ink, bg, True))
-    yy += 1
-    val_lines = _wrap_lines(m.full_value or "(no value)", rw, max_lines=6)
-    for vl in val_lines:
-        if yy >= bot_y:
-            return
-        g.put(rx, yy, vl[:rw], _st(ink, bg))
+    if yy + 1 < safe_bot:
+        g.put(rx, yy, "ACTIVE BELIEF (UNTRUNCATED, SECRET-SCRUBBED)", _st(ink, bg, True))
         yy += 1
-    if m.raw_secret_meta is not None:
-        for k in ("provider", "project", "environment", "ref", "fingerprint"):
-            v = m.raw_secret_meta.get(k)
-            if v and yy < bot_y:
-                g.put(rx, yy, f"  {k:<12} {v}"[:rw], _st(ink45, bg))
+        val_lines = _wrap_lines(m.full_value or "(no value)", rw, max_lines=2 if compact_tab else 5)
+        for vl in val_lines:
+            if yy >= safe_bot:
+                break
+            g.put(rx, yy, vl[:rw], _st(ink, bg))
+            yy += 1
+        if m.raw_secret_meta is not None:
+            for k in ("provider", "project", "environment", "ref", "fingerprint"):
+                v = m.raw_secret_meta.get(k)
+                if v and yy < safe_bot:
+                    g.put(rx, yy, f"  {k:<12} {v}"[:rw], _st(ink45, bg))
+                    yy += 1
+        yy += 1
+
+    if m.active_chat_context and yy + 2 < safe_bot:
+        chat_hdr = f"SURROUNDING CHAT LOG ({m.active_chat_source})"
+        g.put(rx, yy, chat_hdr[: max(1, rw - 20)], _st(ink, bg, True))
+        open_btn = "[⏎ full chat log]"
+        if rw > len(chat_hdr) + len(open_btn) + 2:
+            g.put(rx + rw - len(open_btn), yy, open_btn, _st(colors[m.kind][4], bg, True, _click_meta("open_session")))
+        yy += 1
+        shown_ctx = _select_visible_chat_turns(m.active_chat_context, 3 if compact_tab else 5)
+        tbg = _blend(ink16, bg, 0.38)
+        for ctx_t in shown_ctx:
+            if yy >= safe_bot:
+                break
+            rb = _turn_role_badge(ctx_t.role)
+            mark = "▸" if ctx_t.is_target else " "
+            pfx = f"{mark} {rb} t{ctx_t.turn_id}: "
+            body = " ".join(ctx_t.content.splitlines()).strip()
+            line_cap = 1 if compact_tab else (2 if ctx_t.is_target else 1)
+            for li_w, wl_txt in enumerate(
+                _wrap_lines(body, max(8, rw - len(pfx)), max_lines=min(line_cap, safe_bot - yy))
+            ):
+                if yy >= safe_bot:
+                    break
+                rbg = tbg if ctx_t.is_target else bg
+                if ctx_t.is_target:
+                    g.fill(rx, yy, rw, 1, _st(ink, rbg))
+                lbl = pfx if li_w == 0 else (" " * len(pfx))
+                g.put(rx, yy, lbl[:rw], _st(colors[m.kind][4] if ctx_t.is_target else ink45, rbg, ctx_t.is_target))
+                g.put(rx + len(lbl), yy, wl_txt[: max(0, rw - len(lbl))], _st(ink if ctx_t.is_target else ink45, rbg, ctx_t.is_target))
                 yy += 1
-    yy += 1
+        yy += 1
 
-    if yy < bot_y:
+    if yy + 1 < safe_bot:
         g.put(rx, yy, f"LOADED IN OPEN WINDOWS ({len(m.active_windows)})", _st(ink, bg, True))
         yy += 1
         if not m.active_windows:
-            g.put(rx, yy, "  (not currently injected in any open window — press [i] or [s] to inject)", _st(ink45, bg))
-            yy += 1
+            if yy < safe_bot:
+                g.put(rx, yy, "  (not currently injected in any open window — press [i] or [s] to inject)", _st(ink45, bg))
+                yy += 1
         else:
-            for wl, fid in m.active_windows[:4]:
-                if yy >= bot_y:
+            for wl, fid in m.active_windows[: (2 if compact_tab else 4)]:
+                if yy >= safe_bot:
                     break
                 wmeta = _click_meta("cycle_target")
                 tag = "[≈ summary]" if fid == "summary" else "[full]"
@@ -1002,7 +1164,7 @@ def _draw_tab_context(
                 yy += 1
         yy += 1
 
-    if m.capsule_preview and yy + 2 < bot_y:
+    if m.capsule_preview and yy + 1 < bot_y:
         g.put(rx, yy, "CAPSULE INJECTION PREVIEW", _st(ink, bg, True))
         yy += 1
         for cl in _wrap_lines(m.capsule_preview, rw, max_lines=max(1, bot_y - yy)):
@@ -1057,17 +1219,32 @@ def _draw_tab_revisions(
 
     if revs and yy + 5 < bot_y:
         ev = revs[sel]
-        bx_y = max(yy + 1, bot_y - 6)
+        bx_y = max(yy + 1, bot_y - (8 if ev.chat_context else 6))
         _draw_box(
             g, rx, bx_y, rw, bot_y - bx_y, ink45, bg,
             title=f"rev #{ev.rev_num} · {ev.revision_id[:12]} · {ev.provenance_type}",
-            right=" [t] View lake as_of this rev ",
+            right=" [⏎] Chat log  [t] View lake as_of ",
             title_col=ink,
             right_col=ink,
-            right_meta=_click_meta("time_travel_rev", ev.timestamp),
+            right_meta=_click_meta("open_session"),
         )
-        for j, line in enumerate(_wrap_lines(ev.value, max(8, rw - 4), max_lines=max(1, bot_y - bx_y - 3))):
-            g.put(rx + 2, bx_y + 2 + j, line, _st(ink, bg))
+        max_b_rows = max(1, bot_y - bx_y - 3)
+        by_cur = bx_y + 2
+        if ev.chat_context and max_b_rows >= 3:
+            for ctx_t in _select_visible_chat_turns(ev.chat_context, min(3, max_b_rows)):
+                if by_cur >= bot_y - 1:
+                    break
+                rb = _turn_role_badge(ctx_t.role)
+                mark = "▸" if ctx_t.is_target else " "
+                line = f"{mark} {rb} t{ctx_t.turn_id}: {' '.join(ctx_t.content.split())}"
+                g.put(rx + 2, by_cur, line[: max(8, rw - 4)], _st(ink if ctx_t.is_target else ink45, bg, ctx_t.is_target))
+                by_cur += 1
+        else:
+            for line in _wrap_lines(ev.value, max(8, rw - 4), max_lines=max_b_rows):
+                if by_cur >= bot_y - 1:
+                    break
+                g.put(rx + 2, by_cur, line, _st(ink, bg))
+                by_cur += 1
 
 
 def _draw_tab_relations(
@@ -1203,7 +1380,7 @@ def render_block_detail(
         ("s", "Summary", "inject_summary"),
         ("1-4", "Tabs", "switch_tab_next"),
         ("↑↓", "Lanes", "next_lane"),
-        ("⏎", "Open session", "open_session"),
+        ("⏎", "Chat log", "open_session"),
         ("space", "Grab", "grab"),
         ("esc", "Back", "close"),
     ]

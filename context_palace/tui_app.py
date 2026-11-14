@@ -26,6 +26,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.summarizer import (
+    clean_sentence_preview,
     explain_concept_node,
     get_category_shape,
     summarize_3_to_5_words,
@@ -159,6 +160,8 @@ class PromptScreen(ModalScreen[Optional[Dict[str, str]]]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_mode == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
         first = self.query(Input).first()
         if first:
             first.focus()
@@ -201,8 +204,9 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
         background: {LIGHT_BG} 75%;
     }}
     ConceptCrudScreen > VerticalScroll {{
-        width: 96;
-        max-height: 44;
+        width: 92%;
+        max-width: 132;
+        max-height: 46;
         height: auto;
         background: {DARK_BG};
         color: {DARK_INK};
@@ -288,7 +292,7 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
             yield Input(value=name_val, id="crud-name")
             yield Label("CATEGORY & SHAPE  (▲ architecture · ● config · ★ tool · ■ decision · ◆ general)", classes="crud-label")
             yield Input(value=cat_val, id="crud-category")
-            yield Label("ACTIVE BELIEF VALUE  (what this concept currently states is true)", classes="crud-label")
+            yield Label("ACTIVE BELIEF VALUE  (full text is shown in WHAT THIS NODE REPRESENTS above)", classes="crud-label")
             yield Input(value=val_val, id="crud-value")
             yield Label("CONFIDENCE SCORE (0.00 - 1.00)  &  SHORT TOPIC SUMMARY", classes="crud-label")
             yield Input(value=conf_val, id="crud-confidence")
@@ -301,6 +305,8 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_mode == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
         self._refresh_chrome()
         if self.is_create:
             self.query_one("#crud-name", Input).focus()
@@ -363,12 +369,44 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
                 Text.assemble(
                     (f"{expl['shape']} {expl['title']}  ", th.s_strong),
                     (f"[{self.node_obj.category.upper()} · {int(round(self.node_obj.confidence * 100))}% confidence]", th.s_60),
+                    overflow="fold",
                 ),
-                Text.assemble(("• What this node is: ", th.s_strong), (expl["what_it_is"], th.s_ink)),
-                Text.assemble(("• Why it matters:    ", th.s_strong), (expl["why_it_matters"], th.s_60)),
-                Text.assemble(("• Recorded by:       ", th.s_strong), (expl["origin"], th.s_60)),
-                Text.assemble(("• Graph links:       ", th.s_strong), (expl["connections"], th.s_60)),
+                Text.assemble(("• What this node represents:\n  ", th.s_strong), (expl["what_it_is"].replace("\n", "\n  "), th.s_ink), overflow="fold"),
+                Text.assemble(("• Why it matters: ", th.s_strong), (expl["why_it_matters"], th.s_60), overflow="fold"),
+                Text.assemble(("• Recorded by:    ", th.s_strong), (expl["origin"], th.s_60), overflow="fold"),
+                Text.assemble(("• Graph links:    ", th.s_strong), (expl["connections"], th.s_60), overflow="fold"),
             ]
+            from context_palace.transcript_context import resolve_surrounding_chat
+
+            focus_rev = revs[-1] if revs else None
+            focus_aid = (getattr(focus_rev, "source_agent_id", None) if focus_rev else None) or getattr(
+                self.node_obj, "source_agent_id", ""
+            )
+            focus_tid = int(getattr(focus_rev, "turn_id", 1) or 1) if focus_rev else 1
+            chat_turns, chat_src = resolve_surrounding_chat(
+                self.tui.lake,
+                agent_id=focus_aid,
+                turn_id=focus_tid,
+                value_hint=self.node_obj.active_value or "",
+                window=2,
+            )
+            if chat_turns:
+                exp_lines.append(
+                    Text.assemble(
+                        (f"• Surrounding chat ({chat_src} · {focus_aid}):", th.s_strong),
+                    )
+                )
+                for ct in chat_turns[-5:]:
+                    rb = "YOU" if ct.role in ("user", "human", "operator") else ("MEM" if ct.role == "memory" else "AGT")
+                    mk = "▸" if ct.is_target else " "
+                    snippet = clean_sentence_preview(ct.content, max_len=220)
+                    exp_lines.append(
+                        Text(
+                            f"  {mk} {rb} t{ct.turn_id}: {snippet}",
+                            style=th.s_strong if ct.is_target else th.s_45,
+                            overflow="fold",
+                        )
+                    )
             self.query_one("#crud-explanation-box", Static).update(
                 Panel(
                     Group(*exp_lines),
@@ -401,6 +439,8 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
         btns.append("  ")
         btns.append("[ 💉 Pin & Inject Capsule ]", style=_modal_click(th.s_strong, "pin_and_inject"))
         if not self.is_create:
+            btns.append("  ")
+            btns.append("[ 🗒 Full Chat Log ]", style=_modal_click(th.s_strong, "open_chat_log"))
             btns.append("  ")
             btns.append("[ 🗑 Soft Delete ]", style=_modal_click(th.s_ink, "soft_delete"))
             btns.append("  ")
@@ -443,7 +483,7 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
                 rline.append(f"{state:<10} ", style=th.s_strong if state == "ACTIVE" else th.s_45)
                 rline.append(f"{rev.provenance_type:<14} ", style=th.s_60)
                 rline.append(f"conf {rev.confidence:.2f}  ", style=th.s_60)
-                rline.append(f"{rev.value[:42]}  ", style=th.s_ink)
+                rline.append(f"{clean_sentence_preview(rev.value, max_len=72)}  ", style=th.s_ink)
                 rline.append("[Restore Value]", style=_modal_click(th.s_strong, "restore_revision", rev.value))
                 rline.append("  ")
                 rline.append("[Time-Travel Here]", style=_modal_click(th.s_45, "time_travel_to", str(rev.valid_from)))
@@ -540,6 +580,30 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
     def action_hard_delete(self) -> None:
         orig_id = getattr(self.node_obj, "canonical_name", self.target)
         self.dismiss({"op": "delete", "node_id_or_name": orig_id, "hard": True})
+
+    def action_open_chat_log(self) -> None:
+        if self.node_obj is None:
+            return
+        revs = (
+            list(self.tui.lake.get_belief_history(self.node_obj.node_id))
+            if hasattr(self.tui.lake, "get_belief_history")
+            else []
+        )
+        focus_rev = revs[-1] if revs else None
+        aid = (getattr(focus_rev, "source_agent_id", None) if focus_rev else None) or getattr(
+            self.node_obj, "source_agent_id", ""
+        )
+        tid = int(getattr(focus_rev, "turn_id", 0) or 0) if focus_rev else 0
+        self.app.push_screen(
+            SessionChatScreen(
+                self.tui,
+                agent_id=aid,
+                focus_turn_id=tid,
+                focus_concept=self.node_obj.canonical_name,
+                value_hint=self.node_obj.active_value or "",
+                theme_mode=self.theme_mode,
+            )
+        )
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -697,6 +761,8 @@ class AgentCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_mode == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
         self.query_one("#agent-id", Input).focus()
 
     def _collect(self) -> Dict[str, Any]:
@@ -786,6 +852,8 @@ class CrudHubScreen(ModalScreen[Optional[Dict[str, Any]]]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_mode == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
         self._render_hub()
 
     def _render_hub(self) -> None:
@@ -1137,6 +1205,8 @@ class DragDropStudioScreen(ModalScreen[None]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_mode == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
         self._render_studio()
 
     def _update_banner_only(self) -> None:
@@ -1608,6 +1678,7 @@ class BlocksScreen(Screen[None]):
         Binding("z", "compact", "Compact", show=False),
         Binding("Z", "undo_compact", "Undo compact", show=False),
         Binding("f", "filter", "Filter", show=False),
+        Binding("o", "cycle_sort", "Sort", show=False),
         Binding("n", "cycle_suggested", "Next", show=False),
         Binding("m", "models", "Models", show=False),
         Binding("t", "time_travel", "Time-Travel", show=False),
@@ -1632,6 +1703,7 @@ class BlocksScreen(Screen[None]):
         self.grabbed: Optional[Any] = None
         self.target_key: Optional[str] = None
         self.kind_filter: Optional[str] = None
+        self.sort_by: str = "recent"
         self.suggest_offset: int = 0
         self._mouse_block: Optional[Tuple[int, int]] = None
         self._mouse_dragging = False
@@ -1694,8 +1766,8 @@ class BlocksScreen(Screen[None]):
             for ev in lake.list_conflict_events():
                 if now - float(ev.resolved_at or 0) < BLOCK_CONTESTED_SECONDS:
                     contested.add(ev.node_id)
-        self.blocks = build_blocks(nodes, contested, now=now, kind_filter=self.kind_filter)
-        self._all_blocks = build_blocks(nodes, contested, now=now) if self.kind_filter else self.blocks
+        self.blocks = build_blocks(nodes, contested, now=now, kind_filter=self.kind_filter, sort_by=self.sort_by)
+        self._all_blocks = build_blocks(nodes, contested, now=now, sort_by=self.sort_by) if self.kind_filter else self.blocks
         self._block_meta = self._collect_block_meta(lake)
         self.wells = build_wells(self.tui._fetch_agent_sessions())
         keys = {w.key for w in self.wells}
@@ -1808,10 +1880,17 @@ class BlocksScreen(Screen[None]):
                 lifted_node_id=self.grabbed.node_id if self.grabbed else None,
             )
         )
+        from context_palace.blocks import BLOCK_SORT_LABELS
+
         n_all = len(getattr(self, "_all_blocks", self.blocks))
         tok_all = sum(b.tokens for b in getattr(self, "_all_blocks", self.blocks))
+        sort_desc = (
+            "newest on top"
+            if self.sort_by == "recent"
+            else f"sorted by {BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)}"
+        )
         self.query_one("#blocks-lake-pane").border_subtitle = (
-            f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · newest on top · ↓ consensus bedrock"
+            f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · {sort_desc} · ↓ consensus bedrock"
         )
         ww, wh = self._win_size()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
@@ -1900,8 +1979,16 @@ class BlocksScreen(Screen[None]):
                 style=((th.s_strong if self.kind_filter == k else th.s_ink) if on else th.s_28),
             )
             legend.append("   ")
+        from context_palace.blocks import BLOCK_SORT_LABELS
+
         if self.kind_filter:
             legend.append(f"· filter: {self.kind_filter} [f]   ", style=_modal_click(th.s_strong, "filter"))
+        sort_lbl = BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)
+        sort_chip = f"[o sort: {sort_lbl}]"
+        if not avail or legend.cell_len + len(sort_chip) + 3 <= avail:
+            chip_st = th.s_pill_on if self.sort_by != "recent" else th.s_ink
+            legend.append(sort_chip, style=_modal_click(chip_st, "cycle_sort"))
+            legend.append("   ")
         hint = "width = tokens · 1 col ≈ 100 tok"
         if not avail or legend.cell_len + len(hint) <= avail:
             legend.append(hint, style=th.s_45)
@@ -1965,7 +2052,7 @@ class BlocksScreen(Screen[None]):
             else [
                 ("space", "Grab"), ("⏎", "Open"), ("s", "Summary"), ("i", "Inject"), ("1-9", "Target"),
                 ("p", "Pin"), ("z", "Compact"), ("Z", "Undo"), ("n", "Next"), ("f", "Filter"),
-                ("t", "Time"), ("m", "Models"), ("k", "Theme"), ("b", "Palace"),
+                ("o", "Sort"), ("t", "Time"), ("m", "Models"), ("k", "Theme"), ("b", "Palace"),
             ]
         )
         avail = self._pane_width("#blocks-footer")
@@ -2111,6 +2198,28 @@ class BlocksScreen(Screen[None]):
         self.kind_filter = None if self.kind_filter == kind else kind
         self.sel_node_id = None
         self.sel = (0, 0)
+        self.reload()
+        self.render_all()
+
+    def action_cycle_sort(self) -> None:
+        from context_palace.blocks import BLOCK_SORT_LABELS, BLOCK_SORT_MODES
+
+        idx = BLOCK_SORT_MODES.index(self.sort_by) if self.sort_by in BLOCK_SORT_MODES else 0
+        self.sort_by = BLOCK_SORT_MODES[(idx + 1) % len(BLOCK_SORT_MODES)]
+        self.sel_node_id = None
+        self.sel = (0, 0)
+        self.tui.status_message = f"Blocks sorted by: {BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)}"
+        self.reload()
+        self.render_all()
+
+    def action_set_sort(self, mode: str) -> None:
+        from context_palace.blocks import BLOCK_SORT_LABELS, BLOCK_SORT_MODES
+
+        m = (mode or "recent").strip().lower()
+        self.sort_by = m if m in BLOCK_SORT_MODES else "recent"
+        self.sel_node_id = None
+        self.sel = (0, 0)
+        self.tui.status_message = f"Blocks sorted by: {BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)}"
         self.reload()
         self.render_all()
 
@@ -2327,6 +2436,290 @@ class BlocksScreen(Screen[None]):
             self.render_all()
 
 
+class SessionChatScreen(ModalScreen[Optional[str]]):
+    """Scrollable full session Chat Log & Trajectory viewer anchored around a focused turn/concept."""
+
+    ALLOW_SELECT = True
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("f", "jump_target", "Focus target turn", show=False),
+        Binding("e", "manage_session", "Session settings", show=False),
+        Binding("m", "manage_session", "Session settings", show=False),
+        Binding("up", "scroll_up", show=False),
+        Binding("k", "scroll_up", show=False),
+        Binding("down", "scroll_down", show=False),
+        Binding("j", "scroll_down", show=False),
+        Binding("space", "grab_focused_turn", "Grab focused turn", show=False),
+    ]
+
+    DEFAULT_CSS = f"""
+    SessionChatScreen {{
+        align: center middle;
+        background: {DARK_BG} 72%;
+    }}
+    SessionChatScreen.theme-light {{
+        background: {LIGHT_BG} 72%;
+    }}
+    #chat-log-panel {{
+        width: 90%;
+        height: 86%;
+        max-width: 164;
+        max-height: 46;
+        background: {DARK_BG};
+        color: {DARK_INK};
+        border: round {DARK_INK};
+        padding: 1 2;
+    }}
+    SessionChatScreen.theme-light #chat-log-panel {{
+        background: {LIGHT_BG};
+        color: {LIGHT_INK};
+        border: round {LIGHT_INK};
+    }}
+    #chat-log-scroll {{
+        height: 1fr;
+        margin: 1 0;
+        scrollbar-size-vertical: 1;
+        scrollbar-color: {DARK_INK_45};
+    }}
+    SessionChatScreen.theme-light #chat-log-scroll {{
+        scrollbar-color: {LIGHT_INK_45};
+    }}
+    #chat-log-header, #chat-log-footer {{
+        height: auto;
+    }}
+    """
+
+    def __init__(
+        self,
+        tui: Any,
+        agent_id: str,
+        focus_turn_id: int = 0,
+        focus_concept: str = "",
+        value_hint: str = "",
+        theme_mode: Optional[str] = None,
+    ) -> None:
+        super().__init__()
+        self.tui = tui
+        self.agent_id = agent_id
+        self.focus_turn_id = int(focus_turn_id or 0)
+        self.focus_concept = focus_concept
+        self.value_hint = value_hint
+        self._explicit_theme = theme_mode
+        self.turns: List[Any] = []
+        self.source_label: str = "none"
+        self.status_note: str = ""
+        self._render_seq: int = 0
+        self._target_widget: Optional[Static] = None
+
+    @property
+    def theme_name(self) -> str:
+        return self._explicit_theme or getattr(self.tui, "theme_mode", "dark")
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chat-log-panel"):
+            yield Static(id="chat-log-header")
+            yield VerticalScroll(id="chat-log-scroll")
+            yield Static(id="chat-log-footer")
+
+    def on_mount(self) -> None:
+        self.set_class(self.theme_name == "light", "theme-light")
+        for st in self.query(Static):
+            st.auto_links = False
+        self._render_log()
+        self.call_after_refresh(self.action_jump_target)
+
+    def _render_log(self) -> None:
+        from rich import box
+        from rich.console import Group
+        from rich.panel import Panel
+        from context_palace.block_detail import fmt_dt
+        from context_palace.transcript_context import resolve_session_log
+
+        th = get_theme(self.theme_name)
+        sess = (
+            self.tui.lake.get_agent_session(self.agent_id)
+            if hasattr(self.tui.lake, "get_agent_session")
+            else None
+        )
+        tp = getattr(sess, "transcript_path", None) if sess is not None else None
+        self.turns, self.source_label = resolve_session_log(
+            self.tui.lake,
+            agent_id=self.agent_id,
+            focus_turn_id=self.focus_turn_id,
+            limit=200,
+            transcript_path=tp,
+            value_hint=self.value_hint,
+        )
+
+        # Header
+        head = Table.grid(expand=True)
+        head.add_column(justify="left")
+        head.add_column(justify="right")
+        title = Text()
+        title.append("CHAT LOG & TRAJECTORY  ·  ", style=th.s_strong)
+        title.append(self.agent_id or "(unknown session)", style=th.s_ink)
+        if sess is not None:
+            title.append(f"  [{sess.model_id}]", style=th.s_60)
+        if self.focus_concept:
+            title.append(f"  → {self.focus_concept}", style=th.s_strong)
+        btns = Text()
+        btns.append("[f Jump to Target]", style=_modal_click(th.s_strong, "jump_target"))
+        btns.append("  ")
+        btns.append("[e Session Settings]", style=_modal_click(th.s_ink, "manage_session"))
+        btns.append("  ")
+        btns.append("[× Close (Esc)]", style=_modal_click(th.s_45, "close"))
+        head.add_row(title, btns)
+        sub = Text(
+            f"turns shown: {len(self.turns)}  ·  source: {self.source_label}"
+            + (f"  ·  focused turn: {self.focus_turn_id}" if self.focus_turn_id > 0 else ""),
+            style=th.s_45,
+        )
+        self.query_one("#chat-log-header", Static).update(Group(head, sub))
+
+        self._render_seq += 1
+        seq = self._render_seq
+        self._target_widget = None
+        scroll = self.query_one("#chat-log-scroll", VerticalScroll)
+        scroll.remove_children()
+        if not self.turns:
+            msg_lines = [
+                Text(f"No chat turns found yet for '{self.agent_id}'.", style=th.s_ink),
+                Text(
+                    "Turns appear automatically once transcripts are ingested (`context-palace scan-agents --ingest`) "
+                    "or when `extractor.ingest_turns` / hooks run on a live session.",
+                    style=th.s_60,
+                    overflow="fold",
+                ),
+            ]
+            scroll.mount(Static(Panel(Group(*msg_lines), box=box.ROUNDED, border_style=th.s_45)))
+        else:
+            for idx, ct in enumerate(self.turns):
+                role_l = ct.role.lower()
+                if role_l in ("user", "human", "operator"):
+                    role_tag = "YOU"
+                elif role_l == "memory":
+                    role_tag = "MEMORY REVISION"
+                else:
+                    role_tag = f"AGENT ({self.agent_id})"
+                ts_str = fmt_dt(ct.timestamp) if ct.timestamp else ""
+                hdr = Text()
+                if ct.is_target:
+                    hdr.append("▸ FOCUSED TURN · ", style=th.s_strong)
+                hdr.append(f"TURN {ct.turn_id}", style=th.s_strong if ct.is_target else th.s_ink)
+                hdr.append(f" · {role_tag}", style=th.s_strong if ct.is_target else th.s_60)
+                if ts_str and ts_str != "—":
+                    hdr.append(f" · {ts_str}", style=th.s_45)
+                if ct.extracted_concepts:
+                    hdr.append(f"   extracted → {', '.join(ct.extracted_concepts[:5])}", style=th.s_60)
+
+                body_lines = [hdr, Text(ct.content, style=th.s_ink if ct.is_target else th.s_60, overflow="fold")]
+                if ct.is_target:
+                    w = Static(
+                        Panel(
+                            Group(*body_lines),
+                            box=box.HEAVY,
+                            border_style=th.s_strong,
+                            padding=(0, 1),
+                        ),
+                        id=f"chat-turn-{seq}-target-{idx}",
+                        classes="chat-turn-target",
+                    )
+                    self._target_widget = w
+                else:
+                    w = Static(
+                        Group(*body_lines, Text("─" * 40, style=th.s_28)),
+                        id=f"chat-turn-{seq}-{idx}",
+                    )
+                scroll.mount(w)
+
+        self._update_footer()
+
+    def _update_footer(self) -> None:
+        th = get_theme(self.theme_name)
+        foot = Text()
+        if self.status_note:
+            foot.append(self.status_note, style=th.s_strong)
+        else:
+            foot.append("[↑↓ / j k] Scroll   ", style=th.s_60)
+            foot.append("[f] Focus turn   ", style=_modal_click(th.s_60, "jump_target"))
+            foot.append("[space] Grab turn as block   ", style=_modal_click(th.s_60, "grab_focused_turn"))
+            foot.append("[e] Session CRUD   ", style=_modal_click(th.s_60, "manage_session"))
+            foot.append("[esc] Back", style=_modal_click(th.s_45, "close"))
+        self.query_one("#chat-log-footer", Static).update(foot)
+
+    def action_jump_target(self) -> None:
+        try:
+            if self._target_widget is not None:
+                self._target_widget.scroll_visible(animate=False)
+            else:
+                self.query(".chat-turn-target").last().scroll_visible(animate=False)
+        except Exception:
+            pass
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#chat-log-scroll", VerticalScroll).scroll_up(animate=False)
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#chat-log-scroll", VerticalScroll).scroll_down(animate=False)
+
+    def action_grab_focused_turn(self) -> None:
+        target_turn = next((t for t in self.turns if t.is_target), self.turns[-1] if self.turns else None)
+        if target_turn is None or not hasattr(self.tui.lake, "create_concept"):
+            self.status_note = "Nothing to grab from this session"
+            self._update_footer()
+            return
+        base = self.focus_concept or re.sub(r"[^a-z0-9]+", "_", self.agent_id.lower()).strip("_") or "session"
+        cname = f"{base}_t{target_turn.turn_id}"
+        existing = self.tui.lake.get_concept(cname, include_tombstoned=True)
+        if existing is None:
+            self.tui.lake.create_concept(
+                canonical_name=cname,
+                category="decision" if target_turn.role in ("user", "operator") else "architecture",
+                value=target_turn.content[:400],
+                confidence=0.90,
+                provenance_type="operator_crud",
+                source_agent_id=self.agent_id or "operator",
+                timestamp=target_turn.timestamp or None,
+            )
+            self.status_note = f"Grabbed turn {target_turn.turn_id} → concept '{cname}'"
+        else:
+            self.status_note = f"Turn {target_turn.turn_id} already captured as '{cname}'"
+        self._update_footer()
+
+    def action_manage_session(self) -> None:
+        sess = (
+            self.tui.lake.get_agent_session(self.agent_id)
+            if hasattr(self.tui.lake, "get_agent_session")
+            else None
+        )
+        if sess is None:
+            self.status_note = f"'{self.agent_id}' is not currently registered in agent_sessions"
+            self._render_log()
+            return
+
+        def _done(res: Optional[Dict[str, Any]]) -> None:
+            if res and res.get("op") in ("upsert", "compact", "delete"):
+                op = res["op"]
+                try:
+                    if op == "upsert":
+                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
+                    elif op == "compact":
+                        self.tui.execute_key_action("s", {"op": "upsert", **res["payload"]})
+                        self.tui.execute_key_action("p", {"agent_id": res["payload"]["agent_id"], "query": "compaction"})
+                    elif op == "delete":
+                        self.tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
+                except Exception as exc:
+                    self.status_note = f"Session error: {exc}"
+            self._render_log()
+
+        self.app.push_screen(AgentCrudScreen(self.tui, agent_id=self.agent_id, theme_mode=self.theme_name), _done)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class BlockDetailScreen(ModalScreen[Optional[str]]):
     """`⏎` on a block: v3 2-column 4-tab inspector (`1 Context`, `2 Trajectories`, `3 Revisions`, `4 Relations`)."""
 
@@ -2352,7 +2745,8 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         Binding("u", "update_concept", "Update", show=False),
         Binding("w", "cycle_target", "Cycle window", show=False),
         Binding("a", "add_relation", "Add relation", show=False),
-        Binding("enter", "enter_action", "Open session", show=False),
+        Binding("m", "manage_session", "Manage session", show=False),
+        Binding("enter", "enter_action", "Open chat log", show=False),
         Binding("space", "space_action", "Grab", show=False),
     ]
 
@@ -2737,6 +3131,31 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         self.render_detail()
 
     def action_open_session(self) -> None:
+        if self.active_tab == 2 and self.model and self.model.revisions:
+            revs = list(reversed(self.model.revisions))
+            ev = revs[max(0, min(self.focus_rev, len(revs) - 1))]
+            agent_id = ev.agent_id
+        else:
+            lane, ev = self._current_lane_and_event()
+            if lane is None:
+                self.status_note = "No trajectory session selected"
+                self.render_detail()
+                return
+            agent_id = lane.agent_id
+
+        self.app.push_screen(
+            SessionChatScreen(
+                self.tui,
+                agent_id=agent_id,
+                focus_turn_id=ev.turn_id if ev else 0,
+                focus_concept=self.model.canonical_name if self.model else "",
+                value_hint=ev.value if ev else "",
+                theme_mode=self.theme_name,
+            ),
+            lambda _: self.render_detail(),
+        )
+
+    def action_manage_session(self) -> None:
         lane, _ = self._current_lane_and_event()
         if lane is None:
             self.status_note = "No trajectory session selected"
@@ -3048,6 +3467,8 @@ class ContextPalaceApp(App[None]):
 
     def on_mount(self) -> None:
         self._sync_theme_class()
+        for st in self.query(Static):
+            st.auto_links = False
         self._apply_breakpoint(self.size.width)
         self.set_focus(None)
         self.refresh_panes()
@@ -3282,7 +3703,7 @@ class ContextPalaceApp(App[None]):
         self.refresh_panes()
 
     def action_set_sort_order(self, order: str) -> None:
-        """Set the GRAPH viewing order ('pinned_recent', 'recent', 'session', 'category')."""
+        """Set the GRAPH viewing order ('pinned_recent', 'recent', 'session', 'category', 'color')."""
         self._run(
             "o",
             {"order": order},
@@ -3406,6 +3827,34 @@ class ContextPalaceApp(App[None]):
                 theme_mode=getattr(self.tui, "theme_mode", "dark"),
             ),
             _done,
+        )
+
+    def action_open_chat_log(self, node_id_or_name: str = "") -> None:
+        """Open the scrollable Chat Log & Trajectory viewer anchored around a concept's source turn."""
+        target = (node_id_or_name or getattr(self.tui, "selected_node_id", "") or "").strip()
+        node = self.tui.lake.get_concept(target, include_tombstoned=True) if target else None
+        aid = getattr(node, "source_agent_id", "") if node is not None else (getattr(self.tui, "selected_agent_id", "") or "")
+        tid = 0
+        vhint = getattr(node, "active_value", "") if node is not None else ""
+        if node is not None and hasattr(self.tui.lake, "get_belief_history"):
+            try:
+                revs = list(self.tui.lake.get_belief_history(node.node_id))
+                if revs:
+                    aid = revs[-1].source_agent_id or aid
+                    tid = int(getattr(revs[-1], "turn_id", 0) or 0)
+                    vhint = revs[-1].value or vhint
+            except Exception:
+                pass
+        self.push_screen(
+            SessionChatScreen(
+                self.tui,
+                agent_id=aid,
+                focus_turn_id=tid,
+                focus_concept=getattr(node, "canonical_name", target) if node is not None else target,
+                value_hint=vhint,
+                theme_mode=getattr(self.tui, "theme_mode", "dark"),
+            ),
+            lambda _: self.refresh_panes(),
         )
 
     def action_quick_toggle_pin(self, node_id_or_name: str) -> None:

@@ -37,6 +37,15 @@ KIND_OF_CATEGORY: Dict[str, str] = {
     "secret": "fact",
 }
 KINDS: Tuple[str, ...] = ("belief", "idea", "decision", "fact", "conflict")
+
+BLOCK_SORT_MODES: Tuple[str, ...] = ("recent", "color", "pinned", "tokens")
+BLOCK_SORT_LABELS: Dict[str, str] = {
+    "recent": "newest",
+    "color": "color",
+    "pinned": "pinned",
+    "tokens": "size",
+}
+_KIND_ORDER: Dict[str, int] = {k: i for i, k in enumerate(KINDS)}
 GLYPH: Dict[str, str] = {"belief": "◆", "idea": "✦", "decision": "▲", "fact": "■", "conflict": "✕"}
 
 # (hot bg, hot fg, cold bg, cold fg, glyph colour on the pane background)
@@ -160,8 +169,9 @@ def build_blocks(
     conflicted_node_ids: Optional[Set[str]] = None,
     now: Optional[float] = None,
     kind_filter: Optional[str] = None,
+    sort_by: str = "recent",
 ) -> List[Block]:
-    """Concepts → blocks, newest first (the top of the wall)."""
+    """Concepts → blocks, ordered by ``sort_by`` ('recent', 'color', 'pinned', 'tokens')."""
     now = time.time() if now is None else now
     conflicted = conflicted_node_ids or set()
     out: List[Block] = []
@@ -190,7 +200,22 @@ def build_blocks(
                 summary_tokens=estimate_tokens(f"{sum_info['short_topic']} {sum_info['plain_english']}"),
             )
         )
-    out.sort(key=lambda b: b.updated_at, reverse=True)
+    mode = (sort_by or "recent").strip().lower()
+    if mode in ("color", "colour", "kind"):
+        out.sort(
+            key=lambda b: (
+                _KIND_ORDER.get(b.kind, len(KINDS)),
+                0 if b.pinned else 1,
+                -b.updated_at,
+                b.name.lower(),
+            )
+        )
+    elif mode == "pinned":
+        out.sort(key=lambda b: (0 if b.pinned else 1, -b.updated_at, b.name.lower()))
+    elif mode in ("tokens", "size"):
+        out.sort(key=lambda b: (-b.tokens, -b.updated_at, b.name.lower()))
+    else:
+        out.sort(key=lambda b: b.updated_at, reverse=True)
     return out
 
 

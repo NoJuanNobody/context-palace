@@ -465,6 +465,41 @@ class MemoryPalaceTUI:
             except Exception:
                 rev_ts = []
 
+        selected_chat_ctx: List[Dict[str, Any]] = []
+        selected_chat_src = ""
+        active_nodes = [n for n in nodes if not getattr(n, "tombstoned", False)]
+        audit_node = None
+        if self.selected_node_id:
+            audit_node = next(
+                (n for n in active_nodes if n.canonical_name == self.selected_node_id or n.node_id == self.selected_node_id),
+                None,
+            )
+        if audit_node is None and active_nodes:
+            audit_node = sorted(
+                active_nodes,
+                key=lambda n: (not bool(n.pinned), -float(n.confidence), -float(getattr(n, "updated_at", 0.0))),
+            )[0]
+        if audit_node is not None:
+            try:
+                from context_palace.transcript_context import resolve_surrounding_chat
+
+                n_hist = list(self.lake.get_belief_history(audit_node.node_id)) if hasattr(self.lake, "get_belief_history") else []
+                act_rev = next((r for r in reversed(n_hist) if getattr(r, "valid_to", None) is None), n_hist[-1] if n_hist else None)
+                aid = (getattr(act_rev, "source_agent_id", None) if act_rev else None) or getattr(audit_node, "source_agent_id", "")
+                tid = int(getattr(act_rev, "turn_id", 1) or 1) if act_rev else 1
+                vhint = (getattr(act_rev, "value", "") if act_rev else "") or getattr(audit_node, "active_value", "")
+                ctx_list, selected_chat_src = resolve_surrounding_chat(
+                    self.lake,
+                    agent_id=aid,
+                    turn_id=tid,
+                    value_hint=vhint,
+                    window=1,
+                )
+                selected_chat_ctx = [c.to_dict() for c in ctx_list]
+            except Exception:
+                selected_chat_ctx = []
+                selected_chat_src = ""
+
         return DashboardData(
             now=_time.time(),
             as_of=effective_as_of,
@@ -487,6 +522,8 @@ class MemoryPalaceTUI:
             last_capsule=self.last_capsule,
             last_output=list(self.last_output),
             chat_history=list(self.chat_history),
+            selected_chat_context=selected_chat_ctx,
+            selected_chat_source=selected_chat_src,
             frontend=frontend,
             size=size,
             theme_mode=self.theme_mode,
@@ -1017,7 +1054,7 @@ class MemoryPalaceTUI:
             }
 
         if action_key in ("o", "sort"):
-            orders = ("pinned_recent", "recent", "session", "category")
+            orders = ("pinned_recent", "recent", "session", "category", "color")
             req_order = (payload.get("order") or "").strip().lower()
             if req_order in orders:
                 self.graph_sort_order = req_order
@@ -1029,6 +1066,7 @@ class MemoryPalaceTUI:
                 "recent": "2. Latest Updated",
                 "session": "3. By Session/Agent",
                 "category": "4. ▲ By Category Shape",
+                "color": "5. ◆ By Color / Kind",
             }
             self.status_message = f"Graph viewing order: {labels.get(self.graph_sort_order, self.graph_sort_order)}"
             return {"status": "ok", "action": "sort", "graph_sort_order": self.graph_sort_order}

@@ -181,19 +181,41 @@ def is_substantive_prompt(text: str) -> bool:
     return True
 
 
-def clean_sentence_preview(text: str, max_len: int = 84) -> str:
-    """Clean a raw prompt or value into a single readable line."""
+_SYNTHETIC_NODE_RE = re.compile(
+    r"^(?:pasted[_-]?content(?:[_-]?id)?|paste|clipboard|turn|prompt|snippet|note|item)(?:[_-]?\d+)?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_prompt_wrappers(text: str) -> str:
+    """Strip internal harness/transcript XML wrappers like <pastedcontent id=...> or <USER_REQUEST>."""
     if not text:
         return ""
-    s = re.sub(r"<USER_REQUEST>|</USER_REQUEST>", "", text, flags=re.IGNORECASE)
+    s = str(text)
+    s = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", " ", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", " ", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(
+        r"</?(?:USER_REQUEST|pasted[_-]?content|context|attachment|environment_context|ide_opened_file|system-reminder)\b[^>]*>",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
+def clean_sentence_preview(text: str, max_len: int = 84) -> str:
+    """Clean a raw prompt or value into a single readable line (set max_len<=0 for untruncated)."""
+    if not text:
+        return ""
+    s = scrub_text(_strip_prompt_wrappers(text))
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", "", s)
-    s = re.sub(r"[*_`]", "", s)
+    s = re.sub(r"[*`]", "", s)
     s = re.sub(r"^[-•+]\s*", "", s.strip())
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return ""
-    if len(s) > max_len:
+    if max_len and max_len > 0 and len(s) > max_len:
         return s[: max_len - 1].rstrip() + "…"
     return s
 
@@ -210,6 +232,10 @@ def summarize_3_to_5_words(text: str, fallback: str = "General Topic") -> str:
     m_req = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, flags=re.DOTALL | re.IGNORECASE)
     if m_req:
         raw = m_req.group(1).strip()
+
+    raw = _strip_prompt_wrappers(raw).strip()
+    if not raw:
+        return fallback
 
     if raw.startswith("/") and len(raw.split()) <= 3:
         cmd_words = re.findall(r"[A-Za-z0-9]+", raw.lstrip("/"))
@@ -284,9 +310,10 @@ def summarize_concept(
             if parsed_secret is not None
             else (active_value or summary or short_topic)
         )
-        return {"short_topic": short_topic, "plain_english": scrub_text(plain)}
+        return {"short_topic": short_topic, "plain_english": scrub_text(plain), "full_clean": scrub_text(plain)}
 
     name_clean = re.sub(r"[_/\-]+", " ", canonical_name or "").strip()
+    full_clean = clean_sentence_preview(active_value or summary or "", max_len=0)
     val_clean = clean_sentence_preview(active_value or summary or "", max_len=80)
 
     # Check if active_value already starts with a "Topic — Detail" separator
@@ -296,14 +323,21 @@ def summarize_concept(
             return {
                 "short_topic": left_part.strip(),
                 "plain_english": right_part.strip() or val_clean,
+                "full_clean": full_clean or right_part.strip() or val_clean,
             }
 
     name_words = [w for w in re.findall(r"[A-Za-z0-9]+", name_clean) if w.lower() not in STOPWORDS]
-    val_words = [w for w in re.findall(r"[A-Za-z0-9]+", val_clean) if w.lower() not in STOPWORDS]
+    val_words = [w for w in re.findall(r"[A-Za-z0-9]+", full_clean or val_clean) if w.lower() not in STOPWORDS]
+
+    is_synthetic_name = bool(
+        _SYNTHETIC_NODE_RE.match((canonical_name or "").strip())
+        or re.match(r"^(?:pasted[_-]?content|pastedcontent|turn[_-]?\d+)", canonical_name or "", re.IGNORECASE)
+    )
+    ordered_words = val_words if (is_synthetic_name and len(val_words) >= 2) else (name_words + val_words)
 
     combined: List[str] = []
     seen = set()
-    for w in name_words + val_words:
+    for w in ordered_words:
         lw = w.lower()
         if lw in seen:
             continue
@@ -312,13 +346,17 @@ def summarize_concept(
         if len(combined) >= 5:
             break
 
-    if len(combined) < 3 and name_words:
+    if len(combined) < 3 and name_words and not is_synthetic_name:
         combined = name_words[:5]
 
     short_topic = (
-        " ".join(_format_word(w) for w in combined[:5])
-        if combined
-        else summarize_3_to_5_words(canonical_name)
+        summarize_3_to_5_words(full_clean, fallback=" ".join(_format_word(w) for w in combined[:5]))
+        if (is_synthetic_name and full_clean)
+        else (
+            " ".join(_format_word(w) for w in combined[:5])
+            if combined
+            else summarize_3_to_5_words(full_clean or canonical_name)
+        )
     )
 
     if val_clean and val_clean.lower() != name_clean.lower():
@@ -331,6 +369,7 @@ def summarize_concept(
     return {
         "short_topic": short_topic,
         "plain_english": plain,
+        "full_clean": full_clean or plain,
     }
 
 
@@ -627,32 +666,55 @@ def explain_concept_node(
         }
 
     shape, cat_label = get_category_shape(getattr(node, "category", "architecture"))
+    raw_value = getattr(node, "active_value", "") or ""
+    raw_summary = getattr(node, "summary", "") or ""
     c_info = summarize_concept(
         node.canonical_name,
-        node.active_value,
-        getattr(node, "summary", ""),
+        raw_value,
+        raw_summary,
         node.category,
     )
     title = c_info["short_topic"]
-    plain = c_info["plain_english"]
+    is_secret = (getattr(node, "category", "") or "").strip().lower() == "secret" or parse_secret_block_value(raw_value) is not None
+    full_value = c_info.get("full_clean") or c_info["plain_english"]
+    if not is_secret:
+        sum_stripped = re.sub(
+            rf"^(?:{re.escape(node.canonical_name or '')})\s*[:\-]\s*",
+            "",
+            raw_summary.strip(),
+            flags=re.IGNORECASE,
+        )
+        full_clean_summary = clean_sentence_preview(sum_stripped, max_len=0)
+    else:
+        full_clean_summary = ""
+    plain = c_info["plain_english"] if is_secret else full_value
     conf_pct = int(round(float(getattr(node, "confidence", 0.9)) * 100))
     agent = str(getattr(node, "source_agent_id", "system"))
     prov = provenance or "user_explicit"
     pinned = bool(getattr(node, "pinned", False))
+    est_tokens = max(1, (len(node.canonical_name or "") + len(raw_value or raw_summary or "")) // 4)
 
-    what_it_is = (
-        f"This {node.category} node ({node.canonical_name}) represents '{title}'. "
-        f"Its current active belief is: \"{plain}\"."
-    )
+    what_parts = [
+        f"This {node.category} node (`{node.canonical_name}`) captures '{title}' (~{est_tokens:,} tokens, {conf_pct}% confidence).",
+        f"Full active content: {full_value}" if full_value else f"Current belief: {plain}",
+    ]
+    val_low = (full_value or "").lower()
+    sum_low = (full_clean_summary or "").lower()
+    if sum_low and sum_low not in val_low and not val_low.startswith(sum_low[:40]):
+        what_parts.append(f"Additional summary note: {full_clean_summary}")
+    if edges:
+        what_parts.append(f"It participates in {len(edges)} knowledge graph relationship{'s' if len(edges) != 1 else ''}.")
+    what_it_is = "\n".join(what_parts)
+
     if pinned:
         why_it_matters = (
-            f"★ PINNED ({conf_pct}% confidence) — Always injected into agent Context Capsules "
-            f"so every connected coding session stays aligned on this topic."
+            f"★ PINNED ({conf_pct}% confidence) — Loaded into the base of connected agent Context Capsules "
+            f"so every session inherits this knowledge automatically."
         )
     else:
         why_it_matters = (
-            f"Active in the Context Lake ({conf_pct}% confidence) — Retrieved on-demand whenever "
-            f"an agent queries or works on '{title}'."
+            f"Active in the Context Lake ({conf_pct}% confidence) — Retrieved dynamically or available as a movable block "
+            f"whenever an agent works on '{title}'."
         )
 
     origin = (
@@ -663,7 +725,7 @@ def explain_concept_node(
     conn_parts: List[str] = []
     if edges:
         by_id = node_by_id or {}
-        for e in edges[:4]:
+        for e in edges[:12]:
             if e.source_id == node.node_id:
                 tgt = by_id.get(e.target_id)
                 t_name = tgt.canonical_name if tgt else e.target_id
@@ -673,16 +735,19 @@ def explain_concept_node(
                 s_name = src.canonical_name if src else e.source_id
                 conn_parts.append(f"◄──[{e.relation_type}]──● {s_name}")
 
+    connections_str = "  ·  ".join(conn_parts) if conn_parts else "Standalone node (no outbound/inbound links yet)"
     return {
         "shape": shape,
         "category_label": cat_label,
         "title": title,
         "plain_english": plain,
+        "full_value": full_value,
         "what_it_is": what_it_is,
         "why_it_matters": why_it_matters,
         "origin": origin,
-        "connections": "  ·  ".join(conn_parts) if conn_parts else "Standalone node (no outbound/inbound links yet)",
+        "connections": connections_str,
         "confidence_pct": conf_pct,
+        "est_tokens": est_tokens,
     }
 
 
@@ -743,7 +808,10 @@ def execute_natural_language_agent_turn(
 
     # 1. Check for view-order / sort command
     if any(p in low for p in ("order by", "sort by", "view order")):
-        if "recent" in low or "latest" in low or "time" in low:
+        if "color" in low or "colour" in low or "kind" in low:
+            tui.graph_sort_order = "color"
+            msg = "Updated Graph viewing order to: 5. ◆ Grouped by Color / Kind."
+        elif "recent" in low or "latest" in low or "time" in low:
             tui.graph_sort_order = "recent"
             msg = "Updated Graph viewing order to: 2. Latest Activity First."
         elif "session" in low or "agent" in low:

@@ -904,12 +904,34 @@ class ConversationalMemoryPalace:
         session_tokens = 0
         if session is not None:
             turn_tokens = estimate_tokens(message) + estimate_tokens(answer)
+            prev_turn = int(session.last_processed_turn or 0)
             session.used_tokens += turn_tokens
-            session.last_processed_turn += 2
+            session.last_processed_turn = prev_turn + 2
             session.updated_at = time.time()
             if self.persist_turns:
                 session.metadata["turn_count"] = len(self.history)
                 session.metadata["last_intent"] = intent
+                if hasattr(self.lake, "record_chat_turns"):
+                    now_epoch = session.updated_at
+                    self.lake.record_chat_turns(
+                        self.session_id,
+                        [
+                            {
+                                "turn_id": prev_turn + 1,
+                                "role": "user",
+                                "content": message,
+                                "timestamp": now_epoch,
+                                "intent": intent,
+                            },
+                            {
+                                "turn_id": prev_turn + 2,
+                                "role": "assistant",
+                                "content": answer,
+                                "timestamp": now_epoch + 0.001,
+                                "intent": intent,
+                            },
+                        ],
+                    )
             self.lake.upsert_agent_session(session)
             session_tokens = session.used_tokens
 
