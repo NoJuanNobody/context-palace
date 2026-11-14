@@ -55,10 +55,21 @@ BlocksScreen.theme-light HoverTip {{
 """
 
 
-def place_card(brick: Region, card_w: int, card_h: int, screen_w: int, screen_h: int) -> Tuple[int, int]:
-    """Screen (x, y) for a card beside `brick`: right of it, else left, else below/above; clamped on screen."""
+def place_card(
+    brick: Region, card_w: int, card_h: int, screen_w: int, screen_h: int, bounds: Optional[Region] = None
+) -> Tuple[int, int]:
+    """Screen (x, y) for a card beside `brick`: right of it, else left, else below/above; clamped on screen.
+
+    With `bounds` (the brick's pane) a side that keeps the card inside the pane is preferred, so it doesn't cover the
+    neighbouring pane.
+    """
     max_x, max_y = max(0, screen_w - card_w), max(0, screen_h - card_h)
     y = max(0, min(brick.y, max_y))
+    if bounds is not None:
+        if brick.right + 1 + card_w <= bounds.right:
+            return brick.right + 1, y
+        if brick.x - card_w - 1 >= bounds.x:
+            return brick.x - card_w - 1, y
     if brick.right + 1 + card_w <= screen_w:
         return brick.right + 1, y
     if brick.x - card_w - 1 >= 0:
@@ -88,6 +99,7 @@ class PeekCard(Static):
         mode: str,
         screen_size: Tuple[int, int],
         origin: Tuple[int, int] = (0, 0),
+        bounds: Optional[Region] = None,
     ) -> Region:
         """Render `content` and place the card next to `brick` (screen coords). Returns its screen region."""
         sw, sh = screen_size
@@ -95,7 +107,7 @@ class PeekCard(Static):
         height = min(inspector_height(content, width, compact=True), max(6, sh - 2))
         th = get_theme(mode)
         self.update(render_inspector(content, width, height, mode, th.bg, th.ink, th.ink_45, th.ink_16, compact=True))
-        x, y = place_card(brick, width, height, sw, sh)
+        x, y = place_card(brick, width, height, sw, sh, bounds)
         self.styles.width = width
         self.styles.height = height
         self.styles.offset = (x - origin[0], y - origin[1])

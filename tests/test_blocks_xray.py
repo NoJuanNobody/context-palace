@@ -422,3 +422,14 @@ def test_inject_invalidates_cached_report(demo: dict) -> None:
 
     _run(demo, scenario)
     assert seen["before"] and not seen["after"]
+
+
+def test_place_card_prefers_side_inside_pane_bounds() -> None:
+    from textual.geometry import Region
+
+    from context_palace.blocks_widgets import place_card
+
+    brick, pane = Region(60, 10, 20, 2), Region(0, 5, 90, 30)
+    assert place_card(brick, 54, 7, 200, 52) == (81, 10)  # fits on screen: right of brick (legacy behaviour)
+    x, _ = place_card(brick, 54, 7, 200, 52, bounds=pane)  # would spill over the next pane: flip left
+    assert x + 54 <= brick.x

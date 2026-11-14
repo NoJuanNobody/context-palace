@@ -74,7 +74,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
     }}
     #xray-header {{ height: 3; }}
     #xray-body {{ height: 1fr; }}
-    #xray-layers {{ width: 28; height: 100%; }}
+    #xray-layers {{ width: 36; height: 100%; }}
     #xray-detail {{ width: 1fr; height: 100%; }}
     #xray-footer {{ height: 1; color: {DARK_INK_45}; }}
     SessionXRayScreen.theme-light #xray-footer {{ color: {LIGHT_INK_45}; }}
@@ -113,6 +113,8 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
 
     def on_mount(self) -> None:
         self.set_class(self.theme_name == "light", "theme-light")
+        for wid in ("#xray-header", "#xray-layers", "#xray-detail", "#xray-footer"):
+            self.query_one(wid).auto_links = False  # @click layers must not render as underlined links
         if self._cache is None:
             self._cache = SessionReportCache(lambda: self.tui.lake, post=self.app.call_from_thread)
         # Refresh with the deeper (40-turn) view; the cached sizing report keeps the modal instant meanwhile.
@@ -194,7 +196,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
                 lt.append("\n")
             lt.append_text(line)
             lt.append("\n")
-            lt.append_text(Text(f"   {l.summary}"[:27], style=Style.parse(th.s_45) + style))
+            lt.append_text(Text(f"   {l.summary}"[:35], style=Style.parse(th.s_45) + style))
         lay_w.update(lt)
 
         cur = self._current()

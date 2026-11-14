@@ -88,9 +88,17 @@ ContextMenu {{
     border: round {DARK_INK};
     padding: 0 1;
 }}
-ContextMenu > .option-list--option-highlighted {{
+ContextMenu:focus {{
+    border: round {DARK_INK};
+    background-tint: transparent;
+}}
+ContextMenu > .option-list--option-highlighted,
+ContextMenu:focus > .option-list--option-highlighted,
+ContextMenu > .option-list--option-hover,
+ContextMenu:focus > .option-list--option-hover {{
     background: {DARK_INK};
     color: {DARK_BG};
+    text-style: bold;
 }}
 ContextMenu > .option-list--option-disabled {{
     color: {DARK_INK_45};
@@ -100,9 +108,16 @@ BlocksScreen.theme-light ContextMenu {{
     color: {LIGHT_INK};
     border: round {LIGHT_INK};
 }}
-BlocksScreen.theme-light ContextMenu > .option-list--option-highlighted {{
+BlocksScreen.theme-light ContextMenu:focus {{
+    border: round {LIGHT_INK};
+}}
+BlocksScreen.theme-light ContextMenu > .option-list--option-highlighted,
+BlocksScreen.theme-light ContextMenu:focus > .option-list--option-highlighted,
+BlocksScreen.theme-light ContextMenu > .option-list--option-hover,
+BlocksScreen.theme-light ContextMenu:focus > .option-list--option-hover {{
     background: {LIGHT_INK};
     color: {LIGHT_BG};
+    text-style: bold;
 }}
 BlocksScreen.theme-light ContextMenu > .option-list--option-disabled {{
     color: {LIGHT_INK_45};

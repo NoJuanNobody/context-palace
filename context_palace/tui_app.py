@@ -1804,6 +1804,7 @@ class BlocksScreen(Screen[None]):
             self.query_one(wid).auto_links = False
         self.watch(self.query_one("#blocks-lake-pane"), "scroll_y", lambda *_: (self._hide_tip(), self._sync_peek()))
         self.reload()
+        self.call_after_refresh(self._request_strata)  # is_mounted is still False inside on_mount
         self.call_after_refresh(self.render_all)
         if self.refresh_seconds and self.refresh_seconds > 0:
             self.set_interval(self.refresh_seconds, self._tick)
@@ -2110,6 +2111,7 @@ class BlocksScreen(Screen[None]):
             inspector_from_block(b, self._block_meta.get(b.node_id)), anchor, self.theme_name,
             (self.app.size.width, self.app.size.height),
             origin=(self.styles.padding.left, self.styles.padding.top),
+            bounds=pane.region,
         )
 
     def _header(self, th: Any) -> Any:
