@@ -26,6 +26,7 @@ from textual.screen import ModalScreen, Screen
 from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
+from context_palace.blocks_commands import BlocksCommands
 from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, HoverTip, PeekCard
 from context_palace.context_menu import CONTEXT_MENU_CSS, ContextMenu
 from context_palace.compaction_banner import COMPACTION_BANNER_CSS, CompactionBanner
@@ -1714,6 +1715,7 @@ class BlocksScreen(Screen[None]):
     DEFAULT_CSS = BLOCKS_CSS + CONTEXT_MENU_CSS + COMPACTION_BANNER_CSS
     ALLOW_SELECT = False
     AUTO_FOCUS = ""  # nothing focused: arrows/enter always reach the screen bindings
+    COMMANDS = {BlocksCommands}
     TIP_DELAY = 0.45  # seconds the pointer must rest before a tooltip shows (tests override)
 
     BINDINGS = [
@@ -2609,6 +2611,37 @@ class BlocksScreen(Screen[None]):
         b = self.selected_block()
         self.sel_node_id = b.node_id if b else None
         self.render_all()
+
+    def jump_to_block(self, node_id: str) -> None:
+        """Select a block by id (clearing a hiding kind filter), scroll it into view and show its peek card."""
+        from context_palace.blocks import brick_rect
+
+        if not any(p.block.node_id == node_id for c in self.courses for p in c):
+            if self.kind_filter is None:
+                return
+            self.kind_filter = None
+            self.reload()
+        self.sel_node_id = node_id
+        self._relayout()
+        self._peek_enabled = True
+        self.render_all()
+        pos = next(
+            ((ci, bi) for ci, c in enumerate(self.courses) for bi, p in enumerate(c) if p.block.node_id == node_id),
+            None,
+        )
+        if pos is not None:
+            self.query_one("#blocks-lake-pane").scroll_to_region(
+                brick_rect(self.courses, pos[0], pos[1], self._lake_size()[1]), animate=False
+            )
+            self._sync_peek()
+
+    def jump_to_window(self, agent_id: str) -> None:
+        """Target a context window (same effect as clicking its well)."""
+        saved, self._last_button = self._last_button, 1
+        try:
+            self.action_click_well(agent_id)
+        finally:
+            self._last_button = saved
 
     def action_click_well(self, agent_id: str) -> None:
         if self._last_button != 1:
