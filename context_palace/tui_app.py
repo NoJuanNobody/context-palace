@@ -26,6 +26,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, PeekCard
+from context_palace.context_menu import CONTEXT_MENU_CSS, ContextMenu
 from context_palace.summarizer import (
     clean_sentence_preview,
     explain_concept_node,
@@ -1708,7 +1709,7 @@ class BlocksScreen(Screen[None]):
     Mouse: click a brick to select it (click again to open), drag it onto a well to drop.
     """
 
-    DEFAULT_CSS = BLOCKS_CSS
+    DEFAULT_CSS = BLOCKS_CSS + CONTEXT_MENU_CSS
     ALLOW_SELECT = False
     AUTO_FOCUS = ""  # nothing focused: arrows/enter always reach the screen bindings
 
@@ -1735,6 +1736,8 @@ class BlocksScreen(Screen[None]):
         Binding("g", "open_graph", "Graph", show=False),
         Binding("l", "open_list_all", "List All", show=False),
         Binding("k", "toggle_theme", "Theme", show=False),
+        Binding("shift+f10", "context_menu", "Menu", show=False),
+        Binding(".", "context_menu", "Menu", show=False),
         *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
     ]
 
@@ -1757,6 +1760,7 @@ class BlocksScreen(Screen[None]):
         self._mouse_block: Optional[Tuple[int, int]] = None
         self._mouse_dragging = False
         self._peek_enabled = True
+        self._last_button = 1
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -1770,6 +1774,7 @@ class BlocksScreen(Screen[None]):
             yield Static(id="blocks-inspector")
             yield Static(id="blocks-footer")
         yield PeekCard(id="blocks-peek")
+        yield ContextMenu()
 
     def on_mount(self) -> None:
         self._sync_theme()
@@ -2468,6 +2473,8 @@ class BlocksScreen(Screen[None]):
         import time as _time
 
         # A drag released back over the lake can be followed by a Click on the same Static; ignore it.
+        if self._last_button != 1:
+            return
         if self._mouse_dragging or _time.monotonic() < getattr(self, "_ignore_clicks_until", 0.0):
             return
         if self.grabbed is not None:
@@ -2482,6 +2489,8 @@ class BlocksScreen(Screen[None]):
         self.render_all()
 
     def action_click_well(self, agent_id: str) -> None:
+        if self._last_button != 1:
+            return
         wl = next((w for w in self.wells if w.agent_id == agent_id), None)
         if wl is None:
             return
@@ -2493,10 +2502,148 @@ class BlocksScreen(Screen[None]):
             self.render_all()
 
     def on_mouse_down(self, event: Any) -> None:
+        self._last_button = int(getattr(event, "button", 1) or 1)
         meta = getattr(event.style, "meta", {}) or {}
+        if self.query_one(ContextMenu).is_open:
+            # Mouse-down outside the menu (clicks inside are stopped by the menu): dismiss it and swallow the click.
+            self._close_context_menu()
+            self._mouse_block = None
+            if self._last_button != 3:
+                self._last_button = 0
+                self.set_focus(None)
+                return
+        if self._last_button == 3:
+            event.stop()
+            self._mouse_block = None
+            self._mouse_dragging = False
+            self._open_context_menu(meta, event.screen_x + 1, event.screen_y + 1)  # +1: keep the cursor off item 0
+            return
+        if self._last_button != 1:
+            return
         ref = meta.get("block")
         self._mouse_block = tuple(int(x) for x in ref.split(":")) if isinstance(ref, str) else None
         self._mouse_dragging = False
+
+    # ------------------------------------------------------------------ context menu
+    def _close_context_menu(self) -> None:
+        self.query_one(ContextMenu).close()
+
+    def _open_context_menu(self, meta: Dict[str, Any], x: int, y: int) -> None:
+        self._close_context_menu()
+        if self.grabbed is not None:
+            return
+        ref = meta.get("block")
+        agent = meta.get("well")
+        if isinstance(ref, str):
+            ci, bi = (int(v) for v in ref.split(":"))
+            self.sel = (ci, bi)
+            b = self.selected_block()
+            if b is None:
+                return
+            self.sel_node_id = b.node_id
+            self.render_all()
+            wl = self.target_well()
+            has_win = wl is not None
+            evictable = has_win and b.name in (wl.injected or [])
+            items = [
+                ("open", "Open", True),
+                ("grab", "Grab", True),
+                ("summary", "Summary", has_win),
+                ("pin", "Unpin" if b.pinned else "Pin", hasattr(self.tui.lake, "pin_concept")),
+                ("inject", "Inject", has_win),
+                ("evict", "Evict", bool(evictable)),
+            ]
+            payload: Dict[str, Any] = {"kind": "brick"}
+        elif isinstance(agent, str):
+            wl = next((w for w in self.wells if w.agent_id == agent), None)
+            if wl is None:
+                return
+            self.target_key = wl.key
+            self.tui.selected_agent_id = agent
+            self.render_all()
+            items = [
+                ("xray", "Read X-Ray", True),
+                ("compact", "Compact", True),
+                ("undo", "Undo", True),
+                ("transplant", "Transplant", len(self.wells) > 1),
+            ]
+            payload = {"kind": "well", "agent_id": agent}
+        else:
+            return
+        self.query_one(ContextMenu).open_at(items, payload, x, y)
+
+    def action_context_menu(self) -> None:
+        """Keyboard equivalent of right-click: open the brick menu at the selected brick."""
+        if self.grabbed is not None or self.selected_block() is None:
+            return
+        ci, bi = self.sel
+        lake = self.query_one("#blocks-lake")
+        w, h = lake.size
+        for yy in range(h):
+            for xx in range(w):
+                m = getattr(lake.get_style_at(xx, yy), "meta", None) or {}
+                if m.get("block") == f"{ci}:{bi}":
+                    r = lake.region
+                    self._open_context_menu(m, r.x + xx + 1, r.y + yy + 1)
+                    return
+
+    def on_context_menu_chosen(self, message: ContextMenu.Chosen) -> None:
+        message.stop()
+        aid, payload = message.action_id, message.payload or {}
+        self._close_context_menu()
+        try:
+            self._dispatch_menu(aid, payload)
+        finally:
+            self.set_focus(None)
+
+    def _dispatch_menu(self, aid: str, payload: Dict[str, Any]) -> None:
+        wl = self.target_well()
+        if aid == "open":
+            self.action_open()
+        elif aid == "grab":
+            self.action_grab()
+        elif aid == "summary":
+            self._drop(self.selected_block(), wl, fidelity="summary")
+        elif aid == "pin":
+            self.action_pin()
+        elif aid == "inject":
+            self._drop(self.selected_block(), wl)
+        elif aid == "evict":
+            b = self.selected_block()
+            if b is None or wl is None:
+                return
+            try:
+                self.tui.execute_key_action(
+                    "dnd", {"op": "remove_from_window", "node_id_or_name": b.name, "agent_id": wl.agent_id}
+                )
+            except Exception as exc:
+                self.tui.status_message = f"Evict failed: {exc}"
+            self.reload()
+            self.render_all()
+        elif aid == "xray":
+            if hasattr(self, "action_open_xray") and wl is not None:
+                self.action_open_xray(wl.agent_id)  # type: ignore[attr-defined]
+            else:
+                self.tui.status_message = "X-Ray not available yet"
+                self.render_all()
+        elif aid == "compact":
+            self.action_compact()
+        elif aid == "undo":
+            self.action_undo_compact()
+        elif aid == "transplant":
+            keys = [w.key for w in self.wells]
+            if wl is None or len(keys) < 2:
+                return
+            dst = self.wells[(keys.index(wl.key) + 1) % len(keys)]
+            try:
+                self.tui.execute_key_action(
+                    "dnd",
+                    {"op": "window_to_window", "source_agent_id": wl.agent_id, "target_agent_id": dst.agent_id},
+                )
+            except Exception as exc:
+                self.tui.status_message = f"Transplant failed: {exc}"
+            self.reload()
+            self.render_all()
 
     def on_mouse_move(self, event: Any) -> None:
         if self._mouse_block is not None and not self._mouse_dragging and event.button:
