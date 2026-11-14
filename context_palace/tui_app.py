@@ -26,7 +26,7 @@ from textual.screen import ModalScreen, Screen
 from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
-from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, PeekCard
+from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, HoverTip, PeekCard
 from context_palace.context_menu import CONTEXT_MENU_CSS, ContextMenu
 from context_palace.compaction_banner import COMPACTION_BANNER_CSS, CompactionBanner
 from context_palace.summarizer import (
@@ -1714,6 +1714,7 @@ class BlocksScreen(Screen[None]):
     DEFAULT_CSS = BLOCKS_CSS + CONTEXT_MENU_CSS + COMPACTION_BANNER_CSS
     ALLOW_SELECT = False
     AUTO_FOCUS = ""  # nothing focused: arrows/enter always reach the screen bindings
+    TIP_DELAY = 0.45  # seconds the pointer must rest before a tooltip shows (tests override)
 
     BINDINGS = [
         Binding("escape", "back", "Back", show=False),
@@ -1764,6 +1765,8 @@ class BlocksScreen(Screen[None]):
         self._mouse_dragging = False
         self._peek_enabled = True
         self._last_button = 1
+        self._tip_ref: Optional[Tuple[str, str]] = None
+        self._tip_timer: Any = None
         from context_palace.session_cache import SessionReportCache
 
         self._xray_cache = SessionReportCache(lambda: self.tui.lake, post=lambda fn: self.app.call_from_thread(fn))
@@ -1782,6 +1785,7 @@ class BlocksScreen(Screen[None]):
             yield Static(id="blocks-inspector")
             yield Static(id="blocks-footer")
         yield PeekCard(id="blocks-peek")
+        yield HoverTip(id="blocks-tip")
         yield ContextMenu()
 
     def on_mount(self) -> None:
@@ -1796,7 +1800,7 @@ class BlocksScreen(Screen[None]):
         # Bricks carry @click actions; keep Textual from restyling them as underlined links.
         for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-inspector", "#blocks-footer"):
             self.query_one(wid).auto_links = False
-        self.watch(self.query_one("#blocks-lake-pane"), "scroll_y", lambda *_: self._sync_peek())
+        self.watch(self.query_one("#blocks-lake-pane"), "scroll_y", lambda *_: (self._hide_tip(), self._sync_peek()))
         self.reload()
         self.call_after_refresh(self.render_all)
         if self.refresh_seconds and self.refresh_seconds > 0:
@@ -2620,6 +2624,7 @@ class BlocksScreen(Screen[None]):
             self.render_all()
 
     def on_mouse_down(self, event: Any) -> None:
+        self._hide_tip()
         self._last_button = int(getattr(event, "button", 1) or 1)
         meta = getattr(event.style, "meta", {}) or {}
         if self.query_one(ContextMenu).is_open:
@@ -2762,7 +2767,78 @@ class BlocksScreen(Screen[None]):
             self.reload()
             self.render_all()
 
+    # ------------------------------------------------------------------ hover tooltips
+    def _hide_tip(self) -> None:
+        self._tip_ref = None
+        if self._tip_timer is not None:
+            self._tip_timer.stop()
+            self._tip_timer = None
+        try:
+            self.query_one(HoverTip).hide()
+        except NoMatches:
+            pass
+
+    def _hover(self, meta: Dict[str, Any], x: int, y: int) -> None:
+        ref: Optional[Tuple[str, str]] = None
+        if isinstance(meta.get("block"), str):
+            ref = ("block", meta["block"])
+        elif isinstance(meta.get("stratum"), str) and isinstance(meta.get("well"), str):
+            ref = ("stratum", f"{meta['well']}|{meta['stratum']}")
+        if ref == self._tip_ref:
+            return
+        self._hide_tip()
+        self._tip_ref = ref
+        if ref is None or self.grabbed is not None or self.query_one(ContextMenu).is_open:
+            return
+        self._tip_timer = self.set_timer(self.TIP_DELAY, lambda: self._show_tip(ref, x, y))
+
+    def _tip_text(self, ref: Tuple[str, str]) -> Optional[str]:
+        from context_palace.blocks import fmt_tokens
+
+        kind, val = ref
+        if kind == "block":
+            ci, bi = (int(v) for v in val.split(":"))
+            if not (0 <= ci < len(self.courses) and 0 <= bi < len(self.courses[ci])):
+                return None
+            p = self.courses[ci][bi]
+            if len(p.block.name) <= p.w - 4:
+                return None
+            if (ci, bi) == self.sel and self.query_one(PeekCard).display:
+                return None  # the peek card already shows the full name
+            return p.block.name
+        agent_id, key = val.split("|", 1)
+        wl = next((w for w in self.wells if w.agent_id == agent_id), None)
+        if wl is None:
+            return None
+        seg = next((sg for sg in self._strata_for([wl])[0].get(agent_id, []) if sg.key == key), None)
+        if seg is None:
+            return None
+        return f"{seg.label} · ~{fmt_tokens(seg.tokens)} tokens (est.)"
+
+    def _show_tip(self, ref: Tuple[str, str], x: int, y: int) -> None:
+        self._tip_timer = None
+        if ref != self._tip_ref or self.grabbed is not None or self._mouse_dragging:
+            return
+        text = self._tip_text(ref)
+        if text:
+            self.query_one(HoverTip).show_at(
+                text, x + 1, y + 1, origin=(self.styles.padding.left, self.styles.padding.top)
+            )
+
+    def on_mouse_scroll_down(self, event: Any) -> None:
+        self._hide_tip()
+
+    def on_mouse_scroll_up(self, event: Any) -> None:
+        self._hide_tip()
+
+    def on_leave(self, event: Any) -> None:
+        self._hide_tip()
+
     def on_mouse_move(self, event: Any) -> None:
+        if event.button or self._mouse_dragging:
+            self._hide_tip()
+        else:
+            self._hover(getattr(event.style, "meta", {}) or {}, event.screen_x, event.screen_y)
         if self._mouse_block is not None and not self._mouse_dragging and event.button:
             ci, bi = self._mouse_block
             self.sel = (ci, bi)

@@ -8,7 +8,7 @@ from textual.geometry import Region
 from textual.widgets import Static
 
 from context_palace.inspector import InspectorContent, inspector_height, render_inspector
-from context_palace.tui_view import DARK_BG, LIGHT_BG, get_theme
+from context_palace.tui_view import DARK_BG, DARK_INK, LIGHT_BG, LIGHT_INK, get_theme
 
 PEEK_WIDTH = 54
 
@@ -32,6 +32,24 @@ PeekCard {{
     background: {DARK_BG};
 }}
 BlocksScreen.theme-light PeekCard {{
+    background: {LIGHT_BG};
+}}
+HoverTip {{
+    layer: menu;
+    overlay: screen;
+    constrain: inside inflect;
+    display: none;
+    position: absolute;
+    width: auto;
+    height: auto;
+    max-width: 60;
+    padding: 0 1;
+    border: none;
+    color: {DARK_INK};
+    background: {DARK_BG};
+}}
+BlocksScreen.theme-light HoverTip {{
+    color: {LIGHT_INK};
     background: {LIGHT_BG};
 }}
 """
@@ -88,3 +106,24 @@ class PeekCard(Static):
     def hide(self) -> None:
         self.display = False
         self.content_key = None
+
+
+class HoverTip(Static):
+    """One-line tooltip shown near the pointer (full brick name / stratum size). Never takes focus."""
+
+    can_focus = False
+    ALLOW_SELECT = False
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__("", markup=False, **kwargs)
+        self.text = ""
+
+    def show_at(self, text: str, x: int, y: int, origin: Tuple[int, int] = (0, 0)) -> None:
+        self.text = text
+        self.update(text)
+        self.styles.offset = (x - origin[0], y - origin[1])
+        self.display = True
+
+    def hide(self) -> None:
+        self.display = False
+        self.text = ""
