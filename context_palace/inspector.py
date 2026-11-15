@@ -135,11 +135,76 @@ def inspector_from_session_layer(report: dict, layer: Any) -> InspectorContent:
     )
 
 
+def _is_pill_tracked(pill: Any) -> bool:
+    tracked_attr = getattr(pill, "tracked", None)
+    if tracked_attr is not None:
+        return bool(tracked_attr)
+    return bool(getattr(pill, "tracked_node_id", None) or getattr(pill, "tracked_name", None))
+
+
+def inspector_from_pill(
+    pill: Any,
+    *,
+    custom_name: Optional[str] = None,
+    kind_override: Optional[str] = None,
+) -> InspectorContent:
+    """Content for one disconnected X-Ray `KnowledgePill` (or duck-typed pill object)."""
+    raw_kind = kind_override or getattr(pill, "kind", None) or "fact"
+    kind = raw_kind if raw_kind in KIND_COLORS["dark"] else "fact"
+    tracked = _is_pill_tracked(pill)
+    pinned = bool(getattr(pill, "pinned", False))
+    badges = (["● TRACKED"] + (["● PINNED"] if pinned else [])) if tracked else ["○ EPHEMERAL"]
+    tokens = int(getattr(pill, "tokens", 1) or 1)
+    origin = getattr(pill, "origin", "") or ""
+    tracked_name = getattr(pill, "tracked_name", None)
+    suggested_slug = getattr(pill, "suggested_slug", "") or ""
+    pill_title = getattr(pill, "title", "") or ""
+    title = custom_name or tracked_name or pill_title
+    block_name = custom_name or tracked_name or suggested_slug
+    what_it_is = getattr(pill, "what_it_is", "") or ""
+    content = getattr(pill, "content", "") or ""
+    pill_id = getattr(pill, "pill_id", None) or title
+    return InspectorContent(
+        kind=kind,
+        key=str(pill_id),
+        title=title,
+        subtitle=f"{kind} · ~{fmt_tokens(tokens)} tok · {origin}",
+        glyph=GLYPH.get(kind, "■"),
+        kind_color_key=kind,
+        badges=badges,
+        body=content,
+        sections=[
+            ("what this pill is", what_it_is),
+            (
+                "block name & provenance",
+                f"name: {block_name}\n"
+                f"origin: {origin}\n"
+                f"kind: [t] ◆ Belief  ✦ Idea  ▲ Decision  ■ Fact  ✕ Conflict",
+            ),
+        ],
+        hint="[space] track ● · [n] name (~10w) · [p] pin · [w] raw",
+        quote=False,
+        body_limit=400,
+        section_limit=6,
+    )
+
+
+def _title_lines(c: InspectorContent, tw: int) -> List[str]:
+    """Wrap `c.title` up to 2 header lines when it exceeds the single-line `name_w`."""
+    tag = c.kind.upper()
+    name_w = tw - 2 - (len(tag) + 1 if len(c.title) + 2 + len(tag) + 1 <= tw else 0)
+    if len(c.title) <= name_w:
+        return [c.title]
+    return _wrap_lines(c.title, max(1, name_w), 2)
+
+
 def inspector_scroll_max(c: InspectorContent, width: int, height: int, border: bool = True) -> int:
     """Largest useful `scroll` for `render_inspector(c, width, height, ...)`."""
+    width = max(12, width)
     inset = 2 if border else 0
-    rows = _rows(c, max(8, width - 2 * inset), False)
-    fixed = 3 + (1 if c.hint else 0)
+    tw = max(8, width - 2 * inset)
+    rows = _rows(c, tw, False)
+    fixed = 2 + len(_title_lines(c, tw)) + (1 if c.hint else 0)
     mid_h = max(height, fixed + (2 if border else 0) + 1) - fixed - (2 if border else 0)
     return max(0, len(rows) - mid_h)
 
@@ -168,8 +233,9 @@ def _rows(c: InspectorContent, tw: int, compact: bool) -> List[Tuple[str, str]]:
 
 def inspector_height(c: InspectorContent, width: int, compact: bool = True) -> int:
     """Natural card height (border included) for `render_inspector(..., height=None)`."""
-    tw = max(8, width - 4)
-    return len(_rows(c, tw, compact)) + 3 + (1 if c.hint else 0) + 2
+    tw = max(8, max(12, width) - 4)
+    fixed = 2 + len(_title_lines(c, tw)) + (1 if c.hint else 0)
+    return len(_rows(c, tw, compact)) + fixed + 2
 
 
 def render_inspector(
@@ -191,7 +257,8 @@ def render_inspector(
     inset = 2 if border else 0
     tw = max(8, width - 2 * inset)
     rows = _rows(c, tw, compact)
-    fixed = 3 + (1 if c.hint else 0)
+    title_lines = _title_lines(c, tw)
+    fixed = 2 + len(title_lines) + (1 if c.hint else 0)
     natural = len(rows) + fixed + (2 if border else 0)
     h = natural if height is None else max(fixed + (2 if border else 0) + 1, height)
     mid_h = h - fixed - (2 if border else 0)
@@ -211,14 +278,16 @@ def render_inspector(
             g.put(width - 1, yy, "│", bs)
         g.put(0, h - 1, "╰" + "─" * (width - 2) + "╯", bs)
 
-    # header: glyph + name, kind tag right-aligned when there is room
+    # header: glyph + name (up to 2 wrapped lines), kind tag right-aligned when single line fits
     tag = c.kind.upper()
     g.put(x0, y, c.glyph, _st(gc, bg, True))
-    name_w = tw - 2 - (len(tag) + 1 if len(c.title) + 2 + len(tag) + 1 <= tw else 0)
-    g.put(x0 + 2, y, _crop(c.title, name_w), _st(ink, bg, True))
-    if len(c.title) + 2 + len(tag) + 1 <= tw:
+    show_tag = len(title_lines) == 1 and len(c.title) + 2 + len(tag) + 1 <= tw
+    name_w = max(1, tw - 2 - (len(tag) + 1 if show_tag else 0))
+    for idx, tline in enumerate(title_lines):
+        g.put(x0 + 2, y + idx, _crop(tline, name_w), _st(ink, bg, True))
+    if show_tag:
         g.put(x0 + tw - len(tag), y, tag, _st(gc, bg, True))
-    y += 1
+    y += len(title_lines)
     sub = c.subtitle + ("  " + "  ".join(c.badges) if c.badges else "")
     g.put(x0, y, _crop(sub, tw), _st(ink45, bg))
     y += 1
