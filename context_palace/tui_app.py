@@ -331,8 +331,13 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
                 "2. AUTO-POPULATED FORM FIELDS (PRE-FILLED FROM SELECTED NODE — EDIT IF NEEDED)",
                 classes="crud-label",
             )
-            yield Label("CANONICAL NAME  (unique concept key in the memory lake)", classes="crud-label")
-            yield Input(value=name_val, id="crud-name")
+            yield Label("CANONICAL NAME  (unique concept key in the memory lake · ~10 words / up to 120 chars)", classes="crud-label")
+            yield Input(
+                value=name_val,
+                max_length=120,
+                placeholder="e.g. continuing work on task after losing full conversation history",
+                id="crud-name",
+            )
             yield Label("CATEGORY & SHAPE  (▲ architecture · ● config · ★ tool · ■ decision · ◆ general)", classes="crud-label")
             yield Input(value=cat_val, id="crud-category")
             yield Label("ACTIVE BELIEF VALUE  (full text is shown in WHAT THIS NODE REPRESENTS above)", classes="crud-label")
@@ -534,7 +539,7 @@ class ConceptCrudScreen(ModalScreen[Optional[Dict[str, Any]]]):
         self.query_one("#crud-relations-history", Static).update(Group(*details) if details else Text(""))
 
     def _collect_fields(self) -> Dict[str, Any]:
-        name = self.query_one("#crud-name", Input).value.strip()
+        name = " ".join(self.query_one("#crud-name", Input).value.split())[:120].strip()
         cat = self.query_one("#crud-category", Input).value.strip() or "architecture"
         val = self.query_one("#crud-value", Input).value.strip()
         conf_raw = self.query_one("#crud-confidence", Input).value.strip()
@@ -1918,6 +1923,23 @@ class BlocksScreen(Screen[None]):
             if isinstance(result, str) and result.startswith("chat:"):
                 tid = int(result.split(":", 1)[1] or 0)
                 self.app.push_screen(SessionChatScreen(self.tui, wl.agent_id, focus_turn_id=tid))
+                self.reload()
+                self.render_all()
+                return
+            if isinstance(result, str) and result.startswith("block:"):
+                ref = result.split(":", 1)[1].strip()
+                node = (
+                    self.tui.lake.get_concept(ref, include_tombstoned=True)
+                    if hasattr(self.tui.lake, "get_concept")
+                    else None
+                )
+                nid = node.node_id if node is not None else ref
+                self.reload()
+                self._relayout()
+                self.render_all()
+                self._open_block_detail(nid, wl)
+                return
+            self.reload()
             self.render_all()
 
         self.app.push_screen(
@@ -2428,12 +2450,7 @@ class BlocksScreen(Screen[None]):
         self.reload()
         self.render_all()
 
-    def action_open(self) -> None:
-        b = self.selected_block()
-        if b is None:
-            return
-        self._hide_peek()
-
+    def _open_block_detail(self, node_id: str, well: Optional[Any] = None) -> None:
         def _done(result: Optional[str]) -> None:
             if result == "inject":
                 self._drop(self.selected_block(), self.target_well())
@@ -2454,7 +2471,14 @@ class BlocksScreen(Screen[None]):
                 self.reload()
                 self.render_all()
 
-        self.app.push_screen(BlockDetailScreen(self.tui, b.node_id, self.target_well()), _done)
+        self.app.push_screen(BlockDetailScreen(self.tui, node_id, well or self.target_well()), _done)
+
+    def action_open(self) -> None:
+        b = self.selected_block()
+        if b is None:
+            return
+        self._hide_peek()
+        self._open_block_detail(b.node_id, self.target_well())
 
     def action_cycle_suggested(self) -> None:
         self.suggest_offset += 1

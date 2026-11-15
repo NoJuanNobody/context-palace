@@ -433,3 +433,345 @@ def test_place_card_prefers_side_inside_pane_bounds() -> None:
     assert place_card(brick, 54, 7, 200, 52) == (81, 10)  # fits on screen: right of brick (legacy behaviour)
     x, _ = place_card(brick, 54, 7, 200, 52, bounds=pane)  # would spill over the next pane: flip left
     assert x + 54 <= brick.x
+
+
+# --------------------------------------------------------------------------- Knowledge Pills + ~10-word naming
+def _rich_report(used: int = 110_000, mx: int = 200_000) -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "session": {
+            "agent_id": "claude-code-dev",
+            "used_tokens": used,
+            "max_context_tokens": mx,
+            "utilization_pct": round(used / mx * 100, 2),
+            "model_id": "claude-sonnet-4-5",
+            "window": {"display_label": "dev"},
+        },
+        "palace_context": {
+            "injected_concepts": [
+                {"name": "auth", "fidelity": "full", "category": "decision", "summary": "use passkeys"},
+                {"name": "lake_schema", "fidelity": "summary", "category": "architecture", "summary": "sqlite lake"},
+            ],
+            "sidecar_markdown": "- [belief] auth: passkeys\n- [decision] storage: sqlite\n",
+            "sidecar_exists": True,
+            "sidecar_facts_count": 2,
+            "sidecar_digest": "def",
+            "last_injected_at": 1.0,
+        },
+        "instruction_files": [
+            {"scope": "home", "name": "CLAUDE.md", "path": "/nonexistent/CLAUDE.md", "size_bytes": 1200, "est_tokens": 300}
+        ],
+        "transcript_context": {
+            "size_bytes": 200,
+            "step_count": 12,
+            "compaction_summaries": [
+                {
+                    "kind": "compaction",
+                    "step_index": 42,
+                    "summary": (
+                        "You are continuing work on the task described above, but you have lost access to the full conversation history.\n\n"
+                        "## 1. Task Overview\n"
+                        "- Build disconnected Knowledge Pills for Session X-Ray.\n\n"
+                        "## 8. Next Steps\n"
+                        "- Support naming blocks up to ten words in TUI.\n"
+                    ),
+                }
+            ],
+            "attachments": [],
+            "tools_used": {"Edit": 4, "Read": 6},
+            "files_touched": [
+                {"path": "context_palace/session_xray_screen.py", "references": 5},
+                {"path": "context_palace/xray_pills.py", "references": 3},
+            ],
+        },
+        "turns_source": "transcript",
+        "turns": [
+            {"turn_id": 11, "role": "user", "content": "Split X-Ray strata into clickable pills"},
+            {"turn_id": 12, "role": "assistant", "content": "Implemented spatial pill wall and inspector"},
+        ],
+    }
+
+
+def _find_other_pill_xy(widget: Any, exclude_id: Optional[str]) -> Optional[Tuple[int, int, str]]:
+    for y in range(widget.size.height):
+        for x in range(widget.size.width):
+            meta = getattr(widget.get_style_at(x, y), "meta", None) or {}
+            click = meta.get("@click")
+            if isinstance(click, tuple) and len(click) == 2 and click[0] == "screen.select_pill":
+                args = click[1]
+                pid = str(args[0]) if args else ""
+                if pid and pid != exclude_id:
+                    return (x, y, pid)
+    return None
+
+
+def test_xray_pill_wall_click_selects_pill_and_updates_detail(demo: dict) -> None:
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        scr: BlocksScreen = app.screen  # type: ignore[assignment]
+        for wl in scr.wells[:3]:
+            scr._xray_cache.put(wl.agent_id, _rich_report(used=wl.used, mx=wl.max_tokens))
+        scr.render_all()
+        await pilot.pause()
+
+        xr = SessionXRayScreen(
+            app.tui,
+            scr.wells[0].agent_id,
+            report=_rich_report(),
+            cache=scr._xray_cache,
+            initial_layer="files",
+            theme_mode="dark",
+        )
+        await app.push_screen(xr)
+        await pilot.pause()
+        await pilot.pause()
+
+        seen["first_id"] = xr._selected_pill_id
+        seen["detail_before"] = str(xr.query_one("#xray-detail").render())
+        pills_widget = xr.query_one("#xray-pills")
+        seen["wall_text"] = str(pills_widget.render())
+        hit = _find_other_pill_xy(pills_widget, seen["first_id"])
+        seen["hit"] = hit
+        if hit is not None:
+            px, py, pid = hit
+            await pilot.click("#xray-pills", offset=(px, py))
+            await pilot.pause()
+            seen["after_id"] = xr._selected_pill_id
+            seen["detail_after"] = str(xr.query_one("#xray-detail").render())
+
+    _run(demo, scenario)
+    assert seen["first_id"] is not None
+    assert seen["hit"] is not None
+    assert seen["after_id"] == seen["hit"][2] and seen["after_id"] != seen["first_id"]
+    assert seen["detail_after"] != seen["detail_before"]
+    assert "context_palace/xray_pills.py" in seen["detail_after"]
+
+
+def test_xray_compaction_resumption_directive_renders_as_idea_pill(demo: dict) -> None:
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        xr = SessionXRayScreen(
+            app.tui,
+            "claude-code-dev",
+            report=_rich_report(),
+            initial_layer="capsule",
+            theme_mode="dark",
+        )
+        await app.push_screen(xr)
+        await pilot.pause()
+        await pilot.press("2")
+        await pilot.pause()
+        seen["layer"] = xr.layer_key
+        pill = xr._selected_pill()
+        seen["kind"] = getattr(pill, "kind", None)
+        seen["title"] = getattr(pill, "title", None)
+        seen["wall"] = str(xr.query_one("#xray-pills").render())
+        seen["detail"] = str(xr.query_one("#xray-detail").render())
+
+    _run(demo, scenario)
+    assert seen["layer"] == "checkpoint"
+    assert seen["kind"] == "idea"
+    assert seen["title"] == "Compaction Resumption Frame"
+    assert "✦" in seen["wall"] and "Compaction Resumption Frame" in seen["detail"]
+
+
+def test_xray_space_tracks_and_p_pins_pill_in_lake(demo: dict) -> None:
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        xr = SessionXRayScreen(
+            app.tui,
+            "claude-code-dev",
+            report=_rich_report(),
+            initial_layer="checkpoint",
+            theme_mode="dark",
+        )
+        await app.push_screen(xr)
+        await pilot.pause()
+        pill = xr._selected_pill()
+        seen["before_tracked"] = bool(pill and pill.tracked)
+        await pilot.press("space")
+        await pilot.pause()
+        seen["after_tracked"] = bool(pill and pill.tracked)
+        seen["node_id"] = getattr(pill, "tracked_node_id", None)
+        seen["node_name"] = getattr(pill, "tracked_name", None)
+        seen["detail_tracked"] = str(xr.query_one("#xray-detail").render())
+        seen["header_tracked"] = str(xr.query_one("#xray-header").render())
+        await pilot.press("p")
+        await pilot.pause()
+        seen["after_pinned"] = bool(pill and pill.pinned)
+        node = demo["lake"].get_concept(seen["node_id"])
+        seen["lake_pinned"] = bool(node and node.pinned)
+
+    _run(demo, scenario)
+    assert not seen["before_tracked"]
+    assert seen["after_tracked"] and seen["node_id"]
+    assert demo["lake"].get_concept(seen["node_id"]) is not None
+    assert "● TRACKED" in seen["detail_tracked"]
+    assert "● tracked" in seen["header_tracked"]
+    assert seen["after_pinned"] and seen["lake_pinned"]
+
+
+def test_xray_name_block_about_10_words_persists_in_lake_and_inspector(demo: dict) -> None:
+    ten_word_a = "Continuing work on task after losing full conversation history summary"
+    ten_word_b = "Deterministic knowledge pill decomposition across all five session strata layers"
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        xr = SessionXRayScreen(
+            app.tui,
+            "claude-code-dev",
+            report=_rich_report(),
+            initial_layer="checkpoint",
+            theme_mode="dark",
+        )
+        await app.push_screen(xr)
+        await pilot.pause()
+
+        xr.action_name_block(ten_word_a)
+        await pilot.pause()
+        pill_a = xr._selected_pill()
+        seen["name_a"] = getattr(pill_a, "tracked_name", None)
+        seen["lake_a"] = demo["lake"].get_concept(ten_word_a)
+        seen["detail_a"] = str(xr.query_one("#xray-detail").render())
+
+        await pilot.press("right")
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        inp = xr.query_one("#xray-name-input")
+        seen["naming_open"] = xr._naming_open
+        inp.value = ten_word_b
+        await pilot.press("enter")
+        await pilot.pause()
+        pill_b = xr._selected_pill()
+        seen["naming_closed"] = not xr._naming_open
+        seen["name_b"] = getattr(pill_b, "tracked_name", None)
+        seen["lake_b"] = demo["lake"].get_concept(ten_word_b)
+        seen["detail_b"] = str(xr.query_one("#xray-detail").render())
+
+    _run(demo, scenario)
+    assert len(ten_word_a.split()) == 10
+    assert len(ten_word_b.split()) == 10
+    assert seen["name_a"] == ten_word_a and seen["lake_a"] is not None
+    assert seen["lake_a"].canonical_name == ten_word_a
+    assert "Continuing work on task" in seen["detail_a"]
+    assert seen["naming_open"] and seen["naming_closed"]
+    assert seen["name_b"] == ten_word_b and seen["lake_b"] is not None
+    assert seen["lake_b"].canonical_name == ten_word_b
+    assert "Deterministic knowledge pill" in seen["detail_b"]
+
+
+def test_xray_toggles_view_filter_kind_and_handoffs(demo: dict, tmp_path: Path) -> None:
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        scr: BlocksScreen = app.screen  # type: ignore[assignment]
+        agent_id = scr.target_well().agent_id
+        tp = tmp_path / "xray_toggles.jsonl"
+        tp.write_text(
+            "\n".join([
+                json.dumps({"type": "CHECKPOINT", "step_index": 5, "content": "You are continuing work on the task described above.\n\n## 1. Task Overview\n- Build Knowledge Pills"}),
+                json.dumps({"type": "user", "message": {"content": "hello xray pills"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        sess = demo["lake"].get_agent_session(agent_id)
+        sess.transcript_path = str(tp)
+        demo["lake"].upsert_agent_session(sess)
+        _seed(scr)
+        await pilot.pause()
+
+        await pilot.press("v")
+        await pilot.pause()
+        await pilot.pause()
+        xr: SessionXRayScreen = app.screen  # type: ignore[assignment]
+        seen["start_mode"] = xr._view_mode
+
+        await pilot.press("w")
+        await pilot.pause()
+        seen["raw_mode"] = xr._view_mode
+        seen["raw_detail"] = str(xr.query_one("#xray-detail").render())
+        await pilot.press("w")
+        await pilot.pause()
+        seen["back_pills"] = xr._view_mode
+
+        await pilot.press("f")
+        await pilot.pause()
+        seen["filter_1"] = xr._filter_mode
+        await pilot.press("f")
+        await pilot.pause()
+        seen["filter_2"] = xr._filter_mode
+        await pilot.press("f")
+        await pilot.pause()
+        seen["filter_3"] = xr._filter_mode
+
+        await pilot.press("2")
+        await pilot.pause()
+        await pilot.press("t")
+        await pilot.pause()
+        seen["kind_override"] = xr._kind_override
+
+        await pilot.press("space")
+        await pilot.pause()
+        tracked_name = getattr(xr._selected_pill(), "tracked_name", None)
+        seen["tracked_name"] = tracked_name
+        await pilot.press("o")
+        await pilot.pause()
+        seen["opened_detail"] = type(app.screen).__name__
+        await pilot.press("escape")
+        await pilot.pause()
+        seen["back_blocks"] = type(app.screen).__name__
+
+    _run(demo, scenario)
+    assert seen["start_mode"] == "pills" and seen["raw_mode"] == "raw" and seen["back_pills"] == "pills"
+    assert "Sidecar capsule" in seen["raw_detail"] or "Injected blocks:" in seen["raw_detail"]
+    assert (seen["filter_1"], seen["filter_2"], seen["filter_3"]) == ("tracked", "ephemeral", "all")
+    assert seen["kind_override"] in ("belief", "idea", "decision", "fact", "conflict")
+    assert seen["tracked_name"]
+    assert seen["opened_detail"] == "BlockDetailScreen"
+    assert seen["back_blocks"] == "BlocksScreen"
+
+
+def test_xray_enter_on_turns_layer_hands_off_to_chat_screen(demo: dict) -> None:
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        scr: BlocksScreen = app.screen  # type: ignore[assignment]
+        _seed(scr)
+        await pilot.pause()
+        await pilot.press("v")
+        await pilot.pause()
+        await pilot.press("5")
+        await pilot.pause()
+        seen["layer"] = app.screen.layer_key  # type: ignore[attr-defined]
+        await pilot.press("enter")
+        await pilot.pause()
+        seen["after_enter"] = type(app.screen).__name__
+
+    _run(demo, scenario)
+    assert seen["layer"] == "turns"
+    assert seen["after_enter"] == "SessionChatScreen"
+
+
+def test_concept_crud_accepts_10_word_block_name_without_truncation(demo: dict) -> None:
+    from context_palace.tui_app import ConceptCrudScreen
+
+    ten_words = "Keep all session xray pills trackable with descriptive block names"
+    seen: dict = {}
+
+    async def scenario(app: ContextPalaceApp, pilot: Any) -> None:
+        modal = ConceptCrudScreen(tui=app.tui, is_create=True, theme_mode="dark")
+        await app.push_screen(modal)
+        await pilot.pause()
+        modal.query_one("#crud-name").value = ten_words
+        modal.query_one("#crud-value").value = "Verified 10-word name preservation"
+        fields = modal._collect_fields()
+        seen["collected"] = fields["canonical_name"]
+        modal.dismiss(None)
+
+    _run(demo, scenario)
+    assert len(ten_words.split()) == 10
+    assert seen["collected"] == ten_words
