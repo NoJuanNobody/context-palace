@@ -116,9 +116,9 @@ def _cell_styles(text: Text) -> List[List[Tuple[str, Any]]]:
 
 
 # --------------------------------------------------------------------------- blocks & inspector 10-word support
-def test_blocks_label_w_supports_ten_word_names_without_breaking_max_w() -> None:
+def test_blocks_label_w_and_max_w_stay_compatible_with_hover_and_clamps() -> None:
     assert MIN_W == 12 and MAX_W == 46
-    assert LABEL_W == 76
+    assert LABEL_W == 34
     assert brick_width(10**9) == MAX_W
 
     ten_word_name = "Continuing work on task after losing full conversation history summary"
@@ -134,10 +134,10 @@ def test_blocks_label_w_supports_ten_word_names_without_breaking_max_w() -> None
         hot=True,
     )
     assert len(ten_word_name) == 70
-    assert b.width == 74  # len + 4 <= LABEL_W (76)
+    assert b.width == LABEL_W
 
-    narrow = layout_wall([b], 50)
-    assert narrow[0][0].w == 50  # clamped cleanly on narrow walls
+    narrow = layout_wall([b], 30)
+    assert narrow[0][0].w == 30  # clamped cleanly on narrow walls
 
 
 def test_inspector_wraps_long_ten_word_title_and_keeps_short_title_unchanged() -> None:
