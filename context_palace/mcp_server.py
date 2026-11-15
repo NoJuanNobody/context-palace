@@ -292,6 +292,77 @@ class ContextPalaceMCPServer:
                             "required": ["name_or_id"],
                         },
                     },
+                    {
+                        "name": "context_session_pills",
+                        "description": (
+                            "Decompose an agent session's Context X-Ray strata (capsule, checkpoint, rules, files, turns) "
+                            "into trackable Knowledge Pill items with Lake tracking counts."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "agent_id": {
+                                    "type": "string",
+                                    "description": "Target agent session identifier.",
+                                },
+                                "stratum": {
+                                    "type": "string",
+                                    "enum": ["all", "capsule", "checkpoint", "rules", "files", "turns"],
+                                    "default": "all",
+                                    "description": "X-Ray stratum to inspect ('all' or one specific stratum).",
+                                },
+                                "filter_mode": {
+                                    "type": "string",
+                                    "enum": ["all", "tracked", "ephemeral"],
+                                    "default": "all",
+                                    "description": "Filter pills by Lake tracking status ('all', 'tracked', 'ephemeral').",
+                                },
+                                "turn_limit": {
+                                    "type": "integer",
+                                    "default": 40,
+                                    "description": "Maximum number of recent transcript turns to inspect.",
+                                },
+                            },
+                            "required": ["agent_id"],
+                        },
+                    },
+                    {
+                        "name": "context_track_xray_pill",
+                        "description": (
+                            "Promote and track a session X-Ray Knowledge Pill as a persistent ConceptNode block "
+                            "in the Federated Context Lake. Supports ~10-word descriptive block names up to 120 chars."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "agent_id": {
+                                    "type": "string",
+                                    "description": "Target agent session identifier.",
+                                },
+                                "pill_id": {
+                                    "type": "string",
+                                    "description": "KnowledgePill ID from context_session_pills.",
+                                },
+                                "block_name": {
+                                    "type": ["string", "null"],
+                                    "description": (
+                                        "Optional custom block name; supports ~10-word descriptive names up to 120 chars."
+                                    ),
+                                },
+                                "kind": {
+                                    "type": ["string", "null"],
+                                    "enum": ["belief", "idea", "decision", "fact", "conflict", None],
+                                    "description": "Optional epistemic kind override when tracking the pill.",
+                                },
+                                "pin": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": "Whether to pin the tracked block into reactive Context Capsules.",
+                                },
+                            },
+                            "required": ["agent_id", "pill_id"],
+                        },
+                    },
                 ]
             )
         return tools
@@ -760,7 +831,156 @@ class ContextPalaceMCPServer:
             res = check_secret_block(self.lake, str(args["name_or_id"]))
             return {"status": "ok" if res.get("ok") else "error", **res}
 
+        if name == "context_session_pills":
+            return self._handle_session_pills(args)
+
+        if name == "context_track_xray_pill":
+            return self._handle_track_xray_pill(args)
+
         raise ValueError(f"Unknown MCP tool: {name}")
+
+    @staticmethod
+    def _is_pill_tracked(pill: Any) -> bool:
+        return bool(
+            getattr(pill, "tracked", False)
+            or getattr(pill, "tracked_node_id", None)
+            or getattr(pill, "tracked_name", None)
+        )
+
+    @classmethod
+    def _serialize_xray_pill(cls, pill: Any) -> Dict[str, Any]:
+        tracked_node_id = getattr(pill, "tracked_node_id", None)
+        tracked_name = getattr(pill, "tracked_name", None)
+        return {
+            "pill_id": str(getattr(pill, "pill_id", "")),
+            "stratum": str(getattr(pill, "stratum", "")),
+            "group": str(getattr(pill, "group", "")),
+            "kind": str(getattr(pill, "kind", "fact")),
+            "title": scrub_text(str(getattr(pill, "title", ""))),
+            "summary": scrub_text(str(getattr(pill, "summary", ""))),
+            "content": scrub_text(str(getattr(pill, "content", ""))),
+            "what_it_is": scrub_text(str(getattr(pill, "what_it_is", ""))),
+            "tokens": int(getattr(pill, "tokens", 1) or 1),
+            "origin": scrub_text(str(getattr(pill, "origin", ""))),
+            "suggested_slug": str(getattr(pill, "suggested_slug", "")),
+            "tracked": cls._is_pill_tracked(pill),
+            "tracked_node_id": tracked_node_id,
+            "tracked_name": tracked_name,
+            "pinned": bool(getattr(pill, "pinned", False)),
+            "turn_id": getattr(pill, "turn_id", None),
+            "fidelity": str(getattr(pill, "fidelity", "full")),
+            "source_meta": dict(getattr(pill, "source_meta", None) or {}),
+        }
+
+    def _handle_session_pills(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from context_palace.transcript_context import inspect_session_context
+        from context_palace.xray_pills import (
+            build_all_xray_pills,
+            build_stratum_pills,
+            pill_tracking_counts,
+        )
+
+        agent_id = str(args.get("agent_id") or "")
+        if not agent_id:
+            raise ValueError("agent_id is required")
+        stratum = str(args.get("stratum", "all") or "all")
+        filter_mode = str(args.get("filter_mode", "all") or "all")
+        turn_limit = int(args.get("turn_limit", 40) or 40)
+
+        valid_strata = ("all", "capsule", "checkpoint", "rules", "files", "turns")
+        if stratum not in valid_strata:
+            raise ValueError(f"Invalid stratum: {stratum!r}")
+        if filter_mode not in ("all", "tracked", "ephemeral"):
+            raise ValueError(f"Invalid filter_mode: {filter_mode!r}")
+
+        report = inspect_session_context(self.lake, agent_id, turn_limit=turn_limit)
+        pills_by_stratum = build_all_xray_pills(report, lake=self.lake)
+        pill_tracking_counts(pills_by_stratum)
+
+        strata_order = ("capsule", "checkpoint", "rules", "files", "turns")
+        by_stratum: Dict[str, Dict[str, int]] = {}
+        for s_key in strata_order:
+            items = list(pills_by_stratum.get(s_key) or [])
+            total = len(items)
+            tracked = sum(1 for p in items if self._is_pill_tracked(p))
+            by_stratum[s_key] = {
+                "total": total,
+                "tracked": tracked,
+                "ephemeral": total - tracked,
+            }
+        total_pills = sum(v["total"] for v in by_stratum.values())
+        tracked_pills = sum(v["tracked"] for v in by_stratum.values())
+
+        if stratum == "all":
+            selected = [p for s_key in strata_order for p in (pills_by_stratum.get(s_key) or [])]
+        else:
+            selected = list(build_stratum_pills(report, stratum, lake=self.lake))
+
+        if filter_mode == "tracked":
+            filtered = [p for p in selected if self._is_pill_tracked(p)]
+        elif filter_mode == "ephemeral":
+            filtered = [p for p in selected if not self._is_pill_tracked(p)]
+        else:
+            filtered = selected
+
+        return {
+            "status": "ok",
+            "agent_id": agent_id,
+            "stratum": stratum,
+            "filter_mode": filter_mode,
+            "counts": {
+                "total_pills": total_pills,
+                "tracked_pills": tracked_pills,
+                "ephemeral_pills": total_pills - tracked_pills,
+                "by_stratum": by_stratum,
+            },
+            "pills": [self._serialize_xray_pill(p) for p in filtered],
+        }
+
+    def _handle_track_xray_pill(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from context_palace.transcript_context import inspect_session_context
+        from context_palace.xray_pills import (
+            build_all_xray_pills,
+            normalize_block_name,
+            track_pill_as_block,
+        )
+
+        agent_id = str(args.get("agent_id") or "")
+        pill_id = str(args.get("pill_id") or "")
+        if not agent_id or not pill_id:
+            raise ValueError("agent_id and pill_id are required")
+
+        block_name = args.get("block_name")
+        if block_name is not None:
+            block_name = normalize_block_name(str(block_name), max_words=12, max_chars=120, allow_spaces=True)
+        kind = args.get("kind")
+        pin = bool(args.get("pin", False))
+
+        report = inspect_session_context(self.lake, agent_id)
+        pills_by_stratum = build_all_xray_pills(report, lake=self.lake)
+        target_pill = next(
+            (p for plist in pills_by_stratum.values() for p in plist if p.pill_id == pill_id),
+            None,
+        )
+        if target_pill is None:
+            raise ValueError(f"Pill not found: {pill_id}")
+
+        node = track_pill_as_block(
+            self.lake,
+            target_pill,
+            kind_override=kind,
+            custom_name=block_name,
+            pin=pin,
+            agent_id=agent_id,
+        )
+        node_dict = node.to_dict() if hasattr(node, "to_dict") else dict(node)
+        return {
+            **node_dict,
+            "status": "ok",
+            "agent_id": agent_id,
+            "pill_id": pill_id,
+            "pill": self._serialize_xray_pill(target_pill),
+        }
 
     def handle_jsonrpc(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Handle standard MCP JSON-RPC 2.0 requests (`initialize`, `tools/list`, `tools/call`)."""

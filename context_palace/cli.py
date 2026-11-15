@@ -1269,6 +1269,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_windows.add_argument("--no-sync", action="store_true", help="Inspect persisted lake sessions without local OS probing")
     p_windows.add_argument("--json", action="store_true", help="Output structured JSON")
 
+    # 14. read-session (Session Context X-Ray & Knowledge Pills)
+    p_read_session = subparsers.add_parser(
+        "read-session",
+        help="Inspect a session context window and decompose X-Ray strata into trackable Knowledge Pills",
+    )
+    p_read_session.add_argument("--agent-id", default=None, help="Target agent session identifier")
+    p_read_session.add_argument("--turn-limit", type=int, default=40, help="Maximum transcript turns to inspect")
+    p_read_session.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_read_session.add_argument(
+        "--pills",
+        action="store_true",
+        help="Decompose session X-Ray strata into clickable/trackable Knowledge Pills",
+    )
+    p_read_session.add_argument(
+        "--stratum",
+        choices=["all", "capsule", "checkpoint", "rules", "files", "turns"],
+        default="all",
+        help="Filter Knowledge Pills by X-Ray stratum",
+    )
+    p_read_session.add_argument(
+        "--filter",
+        choices=["all", "tracked", "ephemeral"],
+        default="all",
+        help="Filter Knowledge Pills by Lake tracking state",
+    )
+    p_read_session.add_argument(
+        "--track-pill",
+        default=None,
+        help="Pill ID to promote & track as a first-class ConceptNode block in Context Lake",
+    )
+    p_read_session.add_argument(
+        "--block-name",
+        default=None,
+        help="Custom block name (supports ~10 words / up to 120 chars) when tracking a pill",
+    )
+    p_read_session.add_argument(
+        "--kind",
+        choices=["belief", "idea", "decision", "fact", "conflict"],
+        default=None,
+        help="Override epistemic kind when tracking a pill",
+    )
+    p_read_session.add_argument(
+        "--pin",
+        action="store_true",
+        help="Pin the tracked pill block into the capsule",
+    )
+
     return parser
 
 
@@ -2039,6 +2086,245 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"{name:<28} {loc:<48} {har:<11} {mdl:<18} {usage:<17} {r.get('agent_id', '')}")
         return 0
 
+    if sub == "read-session":
+        return _handle_read_session(lake, args)
+
+    return 0
+
+
+_PILL_KIND_GLYPHS: Dict[str, str] = {
+    "belief": "◆",
+    "idea": "✦",
+    "decision": "▲",
+    "fact": "■",
+    "conflict": "✕",
+}
+_XRAY_STRATA_ORDER = ("capsule", "checkpoint", "rules", "files", "turns")
+
+
+def _is_pill_tracked(pill: Any) -> bool:
+    return bool(
+        getattr(pill, "tracked", False)
+        or getattr(pill, "tracked_node_id", None)
+        or getattr(pill, "tracked_name", None)
+    )
+
+
+def _serialize_pill(pill: Any) -> Dict[str, Any]:
+    """Serialize a KnowledgePill into a JSON-ready dict including explicit `tracked`."""
+    tracked_node_id = getattr(pill, "tracked_node_id", None)
+    tracked_name = getattr(pill, "tracked_name", None)
+    return {
+        "pill_id": str(getattr(pill, "pill_id", "")),
+        "stratum": str(getattr(pill, "stratum", "")),
+        "group": str(getattr(pill, "group", "")),
+        "kind": str(getattr(pill, "kind", "fact")),
+        "title": scrub_text(str(getattr(pill, "title", ""))),
+        "summary": scrub_text(str(getattr(pill, "summary", ""))),
+        "content": scrub_text(str(getattr(pill, "content", ""))),
+        "what_it_is": scrub_text(str(getattr(pill, "what_it_is", ""))),
+        "tokens": int(getattr(pill, "tokens", 1) or 1),
+        "origin": scrub_text(str(getattr(pill, "origin", ""))),
+        "suggested_slug": str(getattr(pill, "suggested_slug", "")),
+        "tracked": _is_pill_tracked(pill),
+        "tracked_node_id": tracked_node_id,
+        "tracked_name": tracked_name,
+        "pinned": bool(getattr(pill, "pinned", False)),
+        "turn_id": getattr(pill, "turn_id", None),
+        "fidelity": str(getattr(pill, "fidelity", "full")),
+        "source_meta": dict(getattr(pill, "source_meta", None) or {}),
+    }
+
+
+def _concept_node_to_dict(node: Any) -> Dict[str, Any]:
+    """Convert a ConceptNode or dict into a ConceptNode dictionary."""
+    if hasattr(node, "to_dict"):
+        return dict(node.to_dict())
+    if isinstance(node, dict):
+        return dict(node)
+    return {
+        "node_id": getattr(node, "node_id", ""),
+        "canonical_name": getattr(node, "canonical_name", ""),
+        "category": getattr(node, "category", "architecture"),
+        "active_value": getattr(node, "active_value", ""),
+        "summary": getattr(node, "summary", ""),
+        "confidence": float(getattr(node, "confidence", 0.9)),
+        "pinned": bool(getattr(node, "pinned", False)),
+        "source_agent_id": getattr(node, "source_agent_id", "operator"),
+        "created_at": float(getattr(node, "created_at", 0.0)),
+        "updated_at": float(getattr(node, "updated_at", 0.0)),
+        "tombstoned": bool(getattr(node, "tombstoned", False)),
+    }
+
+
+def _build_pills_counts(pills_by_stratum: Dict[str, List[Any]]) -> Dict[str, Any]:
+    """Compute total, tracked, ephemeral, and per-stratum pill tracking counts."""
+    from context_palace.xray_pills import pill_tracking_counts
+
+    pill_tracking_counts(pills_by_stratum)
+    by_stratum: Dict[str, Dict[str, int]] = {}
+    for stratum_key in _XRAY_STRATA_ORDER:
+        items = list(pills_by_stratum.get(stratum_key) or [])
+        total = len(items)
+        tracked = sum(1 for p in items if _is_pill_tracked(p))
+        by_stratum[stratum_key] = {
+            "total": total,
+            "tracked": tracked,
+            "ephemeral": total - tracked,
+        }
+    total_pills = sum(v["total"] for v in by_stratum.values())
+    tracked_pills = sum(v["tracked"] for v in by_stratum.values())
+    return {
+        "total_pills": total_pills,
+        "tracked_pills": tracked_pills,
+        "ephemeral_pills": total_pills - tracked_pills,
+        "by_stratum": by_stratum,
+    }
+
+
+def _render_pills_text(
+    agent_id: str,
+    stratum: str,
+    filter_mode: str,
+    counts: Dict[str, Any],
+    pills: List[Any],
+    tracked_block: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Format grouped Knowledge Pills into a scannable CLI summary."""
+    from context_palace.xray_pills import group_pills
+
+    lines: List[str] = [
+        f"Session X-Ray Pills: {agent_id} "
+        f"({counts['tracked_pills']}/{counts['total_pills']} ● tracked · "
+        f"stratum={stratum} · filter={filter_mode})"
+    ]
+    if tracked_block:
+        lines.append(
+            f"Tracked block: {tracked_block.get('canonical_name')} "
+            f"[{tracked_block.get('category')}] "
+            f"(node_id={tracked_block.get('node_id')}, pinned={bool(tracked_block.get('pinned'))})"
+        )
+    groups = group_pills(pills, filter_mode=filter_mode)
+    if not groups:
+        lines.append(f"(no pills matching stratum={stratum}, filter={filter_mode})")
+        return "\n".join(lines)
+
+    for grp in groups:
+        lines.append("")
+        lines.append(f"## {grp.title}")
+        for pill in grp.pills:
+            dot = "●" if _is_pill_tracked(pill) else "○"
+            glyph = _PILL_KIND_GLYPHS.get(str(getattr(pill, "kind", "fact")), "■")
+            pin_tag = " [PINNED]" if getattr(pill, "pinned", False) else ""
+            tname = getattr(pill, "tracked_name", None)
+            tracked_tag = f" -> {tname}" if tname else ""
+            lines.append(
+                f"  {dot} {glyph} {scrub_text(str(pill.title))} "
+                f"({pill.pill_id}) · {int(pill.tokens)}t · {scrub_text(str(pill.origin))}"
+                f"{pin_tag}{tracked_tag}"
+            )
+            lines.append(f"      {scrub_text(str(pill.what_it_is))}")
+    return "\n".join(lines)
+
+
+def _handle_read_session(lake: Any, args: argparse.Namespace) -> int:
+    """Execute the `read-session` CLI subcommand."""
+    from context_palace.transcript_context import (
+        format_session_context_markdown,
+        inspect_session_context,
+    )
+
+    target_agent_id = getattr(args, "agent_id", None)
+    if not target_agent_id:
+        sessions = list(lake.list_agent_sessions()) if hasattr(lake, "list_agent_sessions") else []
+        target_agent_id = sessions[0].agent_id if sessions else "operator"
+
+    turn_limit = int(getattr(args, "turn_limit", 40) or 40)
+    report = inspect_session_context(lake, target_agent_id, turn_limit=turn_limit)
+    use_pills = bool(getattr(args, "pills", False)) or bool(getattr(args, "track_pill", None))
+    json_mode = bool(getattr(args, "json", False))
+
+    if not use_pills:
+        if json_mode:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_session_context_markdown(report))
+        return 0
+
+    from context_palace.xray_pills import (
+        build_all_xray_pills,
+        build_stratum_pills,
+        normalize_block_name,
+        track_pill_as_block,
+    )
+
+    pills_by_stratum = build_all_xray_pills(report, lake=lake)
+    tracked_block_dict: Optional[Dict[str, Any]] = None
+    track_pill_id = getattr(args, "track_pill", None)
+    if track_pill_id:
+        all_pills = [p for s in _XRAY_STRATA_ORDER for p in (pills_by_stratum.get(s) or [])]
+        target_pill = next((p for p in all_pills if p.pill_id == track_pill_id), None)
+        if target_pill is None:
+            err_msg = f"Pill ID not found: {track_pill_id}"
+            if json_mode:
+                print(json.dumps({"status": "error", "error": err_msg, "agent_id": target_agent_id}, indent=2))
+            else:
+                print(f"error: {err_msg}", file=sys.stderr)
+            return 1
+
+        custom_name = getattr(args, "block_name", None)
+        if custom_name is not None:
+            custom_name = normalize_block_name(str(custom_name), max_words=12, max_chars=120, allow_spaces=True)
+
+        node = track_pill_as_block(
+            lake,
+            target_pill,
+            kind_override=getattr(args, "kind", None),
+            custom_name=custom_name,
+            pin=bool(getattr(args, "pin", False)),
+            agent_id=args.agent_id or "operator",
+        )
+        tracked_block_dict = _concept_node_to_dict(node)
+        pills_by_stratum = build_all_xray_pills(report, lake=lake)
+
+    stratum = str(getattr(args, "stratum", "all") or "all")
+    filter_mode = str(getattr(args, "filter", "all") or "all")
+    if stratum == "all":
+        selected_pills = [p for s in _XRAY_STRATA_ORDER for p in (pills_by_stratum.get(s) or [])]
+    else:
+        selected_pills = list(build_stratum_pills(report, stratum, lake=lake))
+
+    if filter_mode == "tracked":
+        filtered_pills = [p for p in selected_pills if _is_pill_tracked(p)]
+    elif filter_mode == "ephemeral":
+        filtered_pills = [p for p in selected_pills if not _is_pill_tracked(p)]
+    else:
+        filtered_pills = list(selected_pills)
+
+    counts = _build_pills_counts(pills_by_stratum)
+    if json_mode:
+        payload: Dict[str, Any] = {
+            "status": "ok",
+            "agent_id": target_agent_id,
+            "stratum": stratum,
+            "filter": filter_mode,
+            "counts": counts,
+            "pills": [_serialize_pill(p) for p in filtered_pills],
+        }
+        if tracked_block_dict is not None:
+            payload["tracked_block"] = tracked_block_dict
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            _render_pills_text(
+                target_agent_id,
+                stratum,
+                filter_mode,
+                counts,
+                filtered_pills,
+                tracked_block=tracked_block_dict,
+            )
+        )
     return 0
 
 
