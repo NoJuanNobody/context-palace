@@ -129,12 +129,17 @@ def build_layers(report: Dict[str, Any]) -> List[Layer]:
     return layers
 
 
-def _read_rule(path: str) -> str:
+def read_rule_excerpt(path: str, max_chars: int = _RULE_READ_CHARS) -> str:
+    """Read and scrub up to `max_chars` characters from a rule/instruction file."""
     try:
         raw = Path(path).expanduser().read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return "(unreadable)"
-    return scrub_text(raw[:_RULE_READ_CHARS]) + ("\n…" if len(raw) > _RULE_READ_CHARS else "")
+    return scrub_text(raw[:max_chars]) + ("\n…" if len(raw) > max_chars else "")
+
+
+def _read_rule(path: str) -> str:
+    return read_rule_excerpt(path, _RULE_READ_CHARS)
 
 
 def layer_text(report: Dict[str, Any], key: str) -> str:
@@ -202,3 +207,26 @@ def stale_key(report: Optional[Dict[str, Any]]) -> Tuple[Any, ...]:
         pc.get("last_injected_at"),
         s.get("used_tokens"),
     )
+
+
+def stratum_pills(
+    report: Optional[Dict[str, Any]],
+    stratum: str,
+    lake: Any = None,
+    well: Any = None,
+) -> List[Any]:
+    """Decompose one session X-Ray stratum into `KnowledgePill` items."""
+    from context_palace.xray_pills import build_stratum_pills
+
+    return build_stratum_pills(report, stratum, lake=lake, well=well)
+
+
+def all_stratum_pills(
+    report: Optional[Dict[str, Any]],
+    lake: Any = None,
+    well: Any = None,
+) -> Dict[str, List[Any]]:
+    """Decompose all five session X-Ray strata into `KnowledgePill` items."""
+    from context_palace.xray_pills import build_all_xray_pills
+
+    return build_all_xray_pills(report, lake=lake, well=well)
