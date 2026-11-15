@@ -72,7 +72,7 @@ COMPACT_AT = 0.80                # matches AgentSession.needs_compaction
 MIN_W, MAX_W = 12, 46            # brick width clamp (cells)
 WELL_MIN_W = 18                  # narrowest well column before dropping to fewer full wells
 MIN_WELL_H = 5
-LABEL_W = 34                     # names up to 30 chars are never truncated
+LABEL_W = 76                     # names up to ~10 words (72 chars) are never truncated
 
 
 def kind_for(category: str, conflicted: bool = False) -> str:
