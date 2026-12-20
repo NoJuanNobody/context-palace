@@ -10,7 +10,10 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
+from textual.geometry import Region, Size
 from textual.screen import ModalScreen
+from textual.strip import Strip
+from textual.widget import Widget
 from textual.widgets import Input, Static
 
 from context_palace.blocks import WARN, _blend, fmt_tokens
@@ -75,6 +78,112 @@ def sort_windows(wells: List[Any], mode: str) -> List[Any]:
 def filter_windows(wells: List[Any], query: str) -> List[Any]:
     terms = [t for t in (query or "").lower().split() if t]
     return [w for w in wells if all(t in window_haystack(w) for t in terms)]
+
+
+class _WindowsListWidget(Widget):
+    """Virtualized row-by-row list for WindowsOverviewScreen.
+
+    Moving the cursor invalidates only the 2 affected rows (old + new) via
+    `refresh(Region(0, y, w, 1))` instead of rebuilding and re-compositing all N rows.
+    """
+
+    can_focus = False
+    ALLOW_SELECT = False
+
+    DEFAULT_CSS = f"""
+    _WindowsListWidget {{
+        width: 1fr;
+        height: auto;
+        background: {DARK_BG};
+    }}
+    WindowsOverviewScreen.theme-light _WindowsListWidget {{
+        background: {LIGHT_BG};
+    }}
+    """
+
+    def __init__(self, owner_screen: "WindowsOverviewScreen", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.auto_links = False
+        self._owner = owner_screen
+        self._rows: List[Any] = []
+        self._cols: Dict[str, int] = {}
+        self._width: int = 120
+        self._th: Any = None
+        self._mode: str = "dark"
+        self._cursor_id: Optional[str] = None
+        self._now: float = 0.0
+        self._empty_msg: str = ""
+
+    def get_content_width(self, container: Size, viewport: Size) -> int:
+        return max(1, self._width)
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        return max(1, len(self._rows))
+
+    def set_state(
+        self,
+        rows: List[Any],
+        cols: Dict[str, int],
+        width: int,
+        th: Any,
+        mode: str,
+        cursor_id: Optional[str],
+        now: float,
+        empty_msg: str,
+    ) -> None:
+        old_len = len(self._rows)
+        old_w = self._width
+        self._rows = rows
+        self._cols = cols
+        self._width = max(1, width)
+        self._th = th
+        self._mode = mode
+        self._cursor_id = cursor_id
+        self._now = now
+        self._empty_msg = empty_msg
+        if len(rows) != old_len or self._width != old_w or self.size.height != max(1, len(rows)):
+            self.refresh(layout=True)
+        else:
+            self.refresh()
+
+    def move_cursor(self, old_idx: int, new_idx: int, new_cursor_id: Optional[str]) -> None:
+        self._cursor_id = new_cursor_id
+        w = max(1, self._width)
+        if 0 <= old_idx < len(self._rows):
+            self.refresh(Region(0, old_idx, w, 1))
+        if 0 <= new_idx < len(self._rows) and new_idx != old_idx:
+            self.refresh(Region(0, new_idx, w, 1))
+
+    def render_line(self, y: int) -> Strip:
+        w = max(1, self._width)
+        th = self._th or get_theme(self._mode)
+        if not self._rows:
+            if y == 0:
+                t = Text("  " + self._empty_msg, style=th.s_45, no_wrap=True, overflow="crop")
+                segs = list(t.render(self.app.console))
+                return Strip(segs, w).adjust_cell_length(w, Style(color=th.ink, bgcolor=th.bg))
+            return Strip.blank(w, Style(color=th.ink, bgcolor=th.bg))
+        if not 0 <= y < len(self._rows):
+            return Strip.blank(w, Style(color=th.ink, bgcolor=th.bg))
+        wl = self._rows[y]
+        t = self._owner._row_text(wl, self._cols, th, self._mode, wl.agent_id == self._cursor_id, self._now)
+        segs = list(t.render(self.app.console))
+        return Strip(segs, w).adjust_cell_length(w, Style(color=th.ink, bgcolor=th.bg))
+
+    @property
+    def content(self) -> Text:
+        th = self._th or get_theme(self._mode)
+        lines = Text(no_wrap=True, overflow="crop")
+        if not self._rows:
+            lines.append("  " + self._empty_msg, style=th.s_45)
+            return lines
+        for i, wl in enumerate(self._rows):
+            if i:
+                lines.append("\n")
+            lines.append_text(
+                self._owner._row_text(wl, self._cols, th, self._mode, wl.agent_id == self._cursor_id, self._now)
+            )
+        return lines
 
 
 class WindowsOverviewScreen(ModalScreen[Optional[str]]):
@@ -169,6 +278,9 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         self.filter_text = ""
         self.cursor_id: Optional[str] = getattr(owner.target_well(), "agent_id", None)
         self._last_button = 1
+        self._report_paint_pending: bool = False
+        self._cached_cols: Optional[Dict[str, int]] = None
+        self._cached_width: int = 0
 
     # ------------------------------------------------------------------ data
     @property
@@ -195,7 +307,7 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
             yield Static(id="win-header")
             yield Input(placeholder="filter windows (name, host, model, key)…", id="win-filter")
             with VerticalScroll(id="win-scroll"):
-                yield Static(id="win-list")
+                yield _WindowsListWidget(self, id="win-list")
             yield Static(id="win-footer")
 
     def on_mount(self) -> None:
@@ -204,7 +316,7 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
             self.query_one(wid).auto_links = False  # @click rows must not render as underlined links
         cache = getattr(self.owner, "_xray_cache", None)
         if cache is not None:
-            for wl in list(self.owner.wells)[:40]:
+            for wl in list(self.owner.wells)[:15]:
                 if wl.used > 0:
                     cache.request(wl.agent_id, self._on_report)
         self.call_after_refresh(self._paint)
@@ -213,8 +325,15 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         self.call_after_refresh(self._paint)
 
     def _on_report(self, _report: Dict[str, Any]) -> None:
+        if not self.is_mounted or self._report_paint_pending:
+            return
+        self._report_paint_pending = True
+        self.set_timer(0.15, self._flush_report_paint)
+
+    def _flush_report_paint(self) -> None:
+        self._report_paint_pending = False
         if self.is_mounted:
-            self._paint()
+            self._paint_list_only()
 
     def check_action(self, action: str, parameters: Tuple[Any, ...]) -> Optional[bool]:
         """While the filter box has focus, letters belong to the box (esc/enter still work)."""
@@ -286,7 +405,8 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
             else:
                 put(" z ", th.ink, True, _click("compact", wl.agent_id), _blend(th.ink_16, bg, 0.5))
         # fill the rest of the row with the row background so the cursor band spans the panel
-        t.append(" " * 200, style=Style(bgcolor=row_bg) + pick)
+        pad_n = max(1, (self._cached_width or 120) - t.cell_len)
+        t.append(" " * pad_n, style=Style(bgcolor=row_bg) + pick)
         return t
 
     def _put_strata(self, t: Text, wl: Any, th: Any, row_bg: str, pick: Style, width: int) -> None:
@@ -325,8 +445,15 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         sub.append(f"sort: {SORT_LABELS[self.sort_mode]}", style=th.s_45)
         if self.filter_text:
             sub.append(f"  ·  filter: “{self.filter_text}”", style=th.s_45)
-        width = max(60, self.query_one("#win-list", Static).size.width or self.query_one("#win-header", Static).size.width or 120)
+        width = max(
+            60,
+            self.query_one("#win-scroll", VerticalScroll).content_size.width
+            or self.query_one("#win-header", Static).size.width
+            or 120,
+        )
         cols = self._columns(width)
+        self._cached_width = width
+        self._cached_cols = cols
         titles = Text(no_wrap=True, overflow="crop")
         titles.append("  " + _fit("KEY", cols["key"]) + " " + _fit("WINDOW", cols["name"]) + " ", style=th.s_45)
         if "loc" in cols:
@@ -346,15 +473,14 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         self.query_one("#win-header", Static).update(Text.assemble(head, "\n", sub, "\n", titles))
 
         now = time.time()
-        lines = Text(no_wrap=True, overflow="crop")
-        if not rows:
-            msg = "no windows match the filter" if self.filter_text else "(no live agent windows — launch `agy` or `claude`)"
-            lines.append("  " + msg, style=th.s_45)
-        for i, wl in enumerate(rows):
-            if i:
-                lines.append("\n")
-            lines.append_text(self._row_text(wl, cols, th, mode, wl.agent_id == self.cursor_id, now))
-        self.query_one("#win-list", Static).update(lines)
+        empty_msg = (
+            "no windows match the filter"
+            if self.filter_text
+            else "(no live agent windows — launch `agy` or `claude`)"
+        )
+        self.query_one("#win-list", _WindowsListWidget).set_state(
+            rows, cols, width, th, mode, self.cursor_id, now, empty_msg
+        )
         keys = "↑↓/jk move · ⏎ target · v x-ray · z compact · / filter · o sort · esc close"
         self.query_one("#win-footer", Static).update(Text(keys, style=th.s_45, no_wrap=True, overflow="ellipsis"))
         self._scroll_to_cursor(rows)
@@ -372,6 +498,33 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         elif idx >= sc.scroll_y + h:
             sc.scroll_to(y=idx - h + 1, animate=False)
 
+    def _paint_list_only(self) -> None:
+        if not self.is_mounted:
+            return
+        th = get_theme(self.theme_name)
+        mode = self.theme_name
+        rows = self.rows
+        if rows and self.cursor_id not in {w.agent_id for w in rows}:
+            self.cursor_id = rows[0].agent_id
+        width = self._cached_width or max(
+            60,
+            self.query_one("#win-scroll", VerticalScroll).content_size.width
+            or self.query_one("#win-header", Static).size.width
+            or 120,
+        )
+        cols = self._cached_cols or self._columns(width)
+        self._cached_width = width
+        self._cached_cols = cols
+        empty_msg = (
+            "no windows match the filter"
+            if self.filter_text
+            else "(no live agent windows — launch `agy` or `claude`)"
+        )
+        self.query_one("#win-list", _WindowsListWidget).set_state(
+            rows, cols, width, th, mode, self.cursor_id, time.time(), empty_msg
+        )
+        self._scroll_to_cursor(rows)
+
     # ------------------------------------------------------------------ mouse
     def on_mouse_down(self, event: Any) -> None:
         self._last_button = int(getattr(event, "button", 1) or 1)
@@ -382,8 +535,16 @@ class WindowsOverviewScreen(ModalScreen[Optional[str]]):
         if not rows:
             return
         i = self._cursor_index(rows)
-        self.cursor_id = rows[max(0, min(len(rows) - 1, i + int(delta)))].agent_id
-        self._paint()
+        new_i = max(0, min(len(rows) - 1, i + int(delta)))
+        new_id = rows[new_i].agent_id
+        if new_id != self.cursor_id:
+            self.cursor_id = new_id
+            lst = self.query_one("#win-list", _WindowsListWidget)
+            if len(lst._rows) == len(rows):
+                lst.move_cursor(i, new_i, new_id)
+                self._scroll_to_cursor(rows)
+            else:
+                self._paint_list_only()
 
     def action_pick_cursor(self) -> None:
         if self.cursor_id and any(w.agent_id == self.cursor_id for w in self.rows):

@@ -262,10 +262,12 @@ def render_pill_wall(
                 eff_scroll = sel.y + sel.h - view_h
             eff_scroll = max(0, min(eff_scroll, max_scroll))
 
+    has_visible_group_hdr = any(body_top <= body_top + (gy - eff_scroll) < h for _, gy in layout.groups)
     group_counts: Dict[str, Tuple[int, int]] = {}
-    for pp in layout.placed:
-        tot, trk = group_counts.get(pp.group_title, (0, 0))
-        group_counts[pp.group_title] = (tot + 1, trk + (1 if _is_pill_tracked(pp.pill) else 0))
+    if has_visible_group_hdr:
+        for pp in layout.placed:
+            tot, trk = group_counts.get(pp.group_title, (0, 0))
+            group_counts[pp.group_title] = (tot + 1, trk + (1 if _is_pill_tracked(pp.pill) else 0))
 
     for gtitle, gy in layout.groups:
         vy = body_top + (gy - eff_scroll)
@@ -283,6 +285,8 @@ def render_pill_wall(
     palette_map = KIND_COLORS.get(mode, KIND_COLORS["dark"])
 
     for pp in layout.placed:
+        if pp.y + pp.h <= eff_scroll or pp.y >= eff_scroll + view_h:
+            continue
         pill = pp.pill
         pid = _pill_id(pill)
         raw_kind = str(getattr(pill, "kind", None) or "fact")
@@ -311,6 +315,7 @@ def render_pill_wall(
         inner_tw = max(1, pp.w - 6)
         meta_w = max(1, pp.w - 4)
         bold_title = is_selected or is_tracked
+        tlines = _wrap_lines(title, inner_tw, 2) if pp.h >= 3 else []
 
         vy0 = body_top + (pp.y - eff_scroll)
         if body_top <= vy0 < h:
@@ -318,17 +323,14 @@ def render_pill_wall(
             if pp.w >= 4:
                 g.put(pp.x + pp.w - 2, vy0, dot, _st(fgc, bgc, True, meta))
             if pp.h >= 3:
-                tlines = _wrap_lines(title, max(1, inner_tw), 2)
                 g.put(pp.x + 3, vy0, _crop(tlines[0], inner_tw), _st(fgc, bgc, bold_title, meta))
             else:
                 g.put(pp.x + 3, vy0, _crop(title, inner_tw), _st(fgc, bgc, bold_title, meta))
 
         if pp.h >= 3:
             vy1 = body_top + (pp.y + 1 - eff_scroll)
-            if body_top <= vy1 < h:
-                tlines = _wrap_lines(title, max(1, inner_tw), 2)
-                if len(tlines) > 1:
-                    g.put(pp.x + 3, vy1, _crop(tlines[1], inner_tw), _st(fgc, bgc, bold_title, meta))
+            if body_top <= vy1 < h and len(tlines) > 1:
+                g.put(pp.x + 3, vy1, _crop(tlines[1], inner_tw), _st(fgc, bgc, bold_title, meta))
             vy2 = body_top + (pp.y + 2 - eff_scroll)
             if body_top <= vy2 < h:
                 dim = _blend(fgc, bgc, 0.28)

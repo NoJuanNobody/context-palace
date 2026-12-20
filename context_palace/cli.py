@@ -1089,6 +1089,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_compact.add_argument("--agent-id", required=True, help="Target agent ID")
     p_compact.add_argument("--query", default="context compaction", help="Focus query if no fusible blocks exist")
     p_compact.add_argument("--output", default=None, help="Optional sidecar path override")
+    p_compact.add_argument(
+        "--dispatch",
+        action="store_true",
+        help="Also dispatch /compact directly to the agent's idle local terminal pane/tab",
+    )
+    p_compact.add_argument(
+        "--force-dispatch",
+        action="store_true",
+        help="Bypass idle/self-terminal safety guards when dispatching /compact",
+    )
+    p_compact.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate terminal dispatch target and safety guards without sending /compact",
+    )
 
     # 6. time-travel
     p_tt = subparsers.add_parser(
@@ -1315,6 +1330,36 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Pin the tracked pill block into the capsule",
     )
+
+    # 15. search (BM25 + GraphRAG memory retrieval)
+    p_search = subparsers.add_parser(
+        "search",
+        aliases=["find"],
+        help="Search memory using Okapi BM25, SQLite FTS5, and GraphRAG (Personalized PageRank + multi-hop paths)",
+    )
+    p_search.add_argument("query", nargs="+", help="Search query text or concept keywords")
+    p_search.add_argument(
+        "--mode",
+        choices=["hybrid", "bm25", "graphrag", "fts5", "cosine"],
+        default="hybrid",
+        help="Retrieval mode (default: hybrid)",
+    )
+    p_search.add_argument("--top-k", type=int, default=8, help="Maximum seed concepts to retrieve (default: 8)")
+    p_search.add_argument(
+        "--hops",
+        type=int,
+        default=None,
+        help="Graph expansion depth (default: 0 for bm25/fts5, 1 for hybrid/graphrag)",
+    )
+    p_search.add_argument("--k1", type=float, default=1.2, help="Okapi BM25 k1 saturation parameter (default: 1.2)")
+    p_search.add_argument("--b", type=float, default=0.75, help="Okapi BM25 length normalization b (default: 0.75)")
+    p_search.add_argument("--alpha", type=float, default=0.85, help="Personalized PageRank damping alpha (default: 0.85)")
+    p_search.add_argument("--category", default=None, help="Filter concepts by category")
+    p_search.add_argument("--as-of", type=float, default=None, help="Bitemporal point-in-time Unix timestamp")
+    p_search.add_argument("--include-pinned", action="store_true", help="Prioritize pinned concepts in search seeds")
+    p_search.add_argument("--include-tombstoned", action="store_true", help="Include soft-deleted concepts")
+    p_search.add_argument("--include-turns", action="store_true", help="Also search stored chat_turns via FTS5 BM25")
+    p_search.add_argument("--json", action="store_true", help="Output structured JSON")
 
     return parser
 
@@ -1553,6 +1598,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         payload_c: Dict[str, Any] = {"agent_id": args.agent_id, "query": args.query}
         if args.output:
             payload_c["sidecar_path"] = args.output
+        if getattr(args, "dispatch", False):
+            payload_c["dispatch"] = True
+        if getattr(args, "force_dispatch", False):
+            payload_c["force_dispatch"] = True
+        if getattr(args, "dry_run", False):
+            payload_c["dry_run"] = True
         res = tui.execute_key_action("compact", payload_c)
         print(json.dumps(res, indent=2))
         return 0
@@ -2088,6 +2139,63 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if sub == "read-session":
         return _handle_read_session(lake, args)
+
+    if sub in ("search", "find"):
+        query_text = " ".join(args.query).strip()
+        result = retriever.search_memory(
+            query=query_text,
+            top_k=args.top_k,
+            hops=args.hops,
+            as_of=args.as_of,
+            include_pinned=bool(args.include_pinned),
+            mode=args.mode,
+            k1=args.k1,
+            b=args.b,
+            alpha=args.alpha,
+            include_turns=bool(args.include_turns),
+            category=args.category,
+            include_tombstoned=bool(args.include_tombstoned),
+        )
+        if args.json:
+            print(json.dumps(result.to_dict(), indent=2))
+            return 0
+
+        print(
+            f"Context Palace Search ({result.mode}, k1={result.k1}, b={result.b}, alpha={result.alpha}) "
+            f"— {len(result.hits)} concept(s), {len(result.edges)} edge(s)"
+        )
+        print("-" * 116)
+        if result.hits:
+            print(f"{'NODE':<26} {'CAT':<13} {'HOP':<6} {'SCORE':>7} {'BM25':>7} {'COS':>6} {'PPR':>6}  {'VALUE'}")
+            print("-" * 116)
+            for hit in result.hits:
+                hop_label = "seed" if hit.is_seed else (f"{hit.hop_distance}h" if hit.hop_distance is not None else "-")
+                val = (hit.node.active_value or "").replace("\n", " ").strip()
+                if len(val) > 48:
+                    val = val[:45] + "..."
+                print(
+                    f"{hit.node.canonical_name[:25]:<26} {hit.node.category[:12]:<13} {hop_label:<6} "
+                    f"{hit.score:>7.3f} {hit.bm25_score:>7.3f} {hit.cosine_score:>6.3f} {hit.ppr_score:>6.3f}  {val}"
+                )
+        else:
+            print(f"No matching concepts for query: {query_text!r}")
+
+        if result.paths:
+            print("\nGraph Paths:")
+            for p in result.paths[:8]:
+                print(f"  - {p.path_description} (hops={p.hops}, w={p.weight:.2f})")
+
+        if result.communities:
+            print("\nGraph Communities:")
+            for c in result.communities[:5]:
+                print(f"  - [{c.community_id}] {c.summary}")
+
+        if result.chat_turns:
+            print(f"\nMatching Session Turns ({len(result.chat_turns)}):")
+            for t in result.chat_turns[:5]:
+                snippet = str(t.get("content") or "").replace("\n", " ").strip()[:80]
+                print(f"  - {t.get('agent_id')}#t{t.get('turn_id')} (bm25={t.get('bm25_score', 0.0):.3f}): {snippet}")
+        return 0
 
     return 0
 

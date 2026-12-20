@@ -628,6 +628,10 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         self._pills_by_stratum: Dict[str, List[KnowledgePill]] = {}
         self._selected_pill_id: Optional[str] = None
         self._last_layout: Optional[PillWallLayout] = None
+        self._pills_version: int = 0
+        self._layout_cache_key: Optional[Tuple[str, str, int, int]] = None
+        self._chrome_painted: bool = False
+        self._pill_hdr_meta: Optional[Tuple[str, int, str, int, int]] = None
         self._wall_scroll = 0
         self._detail_scroll = 0
         self._scroll = 0
@@ -679,6 +683,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         self.call_after_refresh(self._paint)
 
     def on_resize(self, event: Any) -> None:
+        self._chrome_painted = False
         self.call_after_refresh(self._paint)
 
     def _ready(self, report: Dict[str, Any]) -> None:
@@ -703,6 +708,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         return wells[0] if wells else None
 
     def _rebuild_pills(self) -> None:
+        self._pills_version += 1
         if self.report is None:
             self._pills_by_stratum = {k: [] for k in LAYER_ORDER}
             self._selected_pill_id = None
@@ -779,12 +785,16 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
                 pw = max(24, self.query_one("#xray-pills", Static).size.width or 72)
             except Exception:
                 pw = 72
+        key = (self.layer_key, self._filter_mode, pw, self._pills_version)
+        if self._last_layout is not None and self._layout_cache_key == key:
+            return self._last_layout
         layout = layout_pill_wall(
             self._pills_by_stratum.get(self.layer_key, []),
             pw,
             filter_mode=self._filter_mode,
         )
         self._last_layout = layout
+        self._layout_cache_key = key
         return layout
 
     # ------------------------------------------------------------------ render
@@ -794,8 +804,78 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
     def _current(self) -> Optional[Layer]:
         return next((l for l in self.layer_list() if l.key == self.layer_key), None)
 
-    def _paint(self) -> None:
+    def _paint_pills_and_detail(self) -> None:
+        if not self.is_mounted or self.report is None or self._view_mode != "pills":
+            self._paint()
+            return
+        th = get_theme(self.theme_name)
+        mode = self.theme_name
+        pills_w = self.query_one("#xray-pills", Static)
+        detail = self.query_one("#xray-detail", Static)
+
+        pw = max(24, pills_w.size.width or 72)
+        ph = max(6, pills_w.size.height or 28)
+        layout = self._ensure_layout()
+
+        if (
+            self._pill_hdr_meta is not None
+            and self._pill_hdr_meta[0] == self.layer_key
+            and self._pill_hdr_meta[1] == self._pills_version
+        ):
+            _, _, lbl, trk, tot = self._pill_hdr_meta
+        else:
+            layer_pills = self._pills_by_stratum.get(self.layer_key, [])
+            trk = sum(1 for p in layer_pills if p.tracked)
+            tot = len(layer_pills)
+            cur = self._current()
+            lbl = cur.label.upper() if cur else self.layer_key.upper()
+            self._pill_hdr_meta = (self.layer_key, self._pills_version, lbl, trk, tot)
+
+        hdr = f"{lbl} PILLS  {trk}/{tot} ● tracked  [{self._filter_mode}]"
+        wall_text, eff_scroll = render_pill_wall(
+            layout,
+            selected_pill_id=self._selected_pill_id,
+            width=pw,
+            height=ph,
+            scroll=self._wall_scroll,
+            mode=mode,
+            bg=th.bg,
+            ink=th.ink,
+            ink45=th.ink_45,
+            ink16=th.ink_16,
+            header_title=hdr,
+        )
+        self._wall_scroll = eff_scroll
+        pills_w.update(wall_text)
+
+        dw, dh = max(20, detail.size.width or 48), max(8, detail.size.height or 24)
+        selected_pill = self._selected_pill()
+        if selected_pill is not None:
+            c = _pill_to_inspector(
+                selected_pill,
+                custom_name=self._custom_block_name,
+                kind_override=self._kind_override,
+            )
+            self._detail_scroll = max(0, min(self._detail_scroll, inspector_scroll_max(c, dw, dh)))
+            self._scroll = self._detail_scroll
+            detail.update(
+                render_inspector(c, dw, dh, mode, th.bg, th.ink, th.ink_45, th.ink_16, scroll=self._detail_scroll)
+            )
+        else:
+            cur = self._current()
+            if cur is not None:
+                c = inspector_from_session_layer(self.report, cur)
+                self._detail_scroll = max(0, min(self._detail_scroll, inspector_scroll_max(c, dw, dh)))
+                self._scroll = self._detail_scroll
+                detail.update(
+                    render_inspector(c, dw, dh, mode, th.bg, th.ink, th.ink_45, th.ink_16, scroll=self._detail_scroll)
+                )
+
+    def _paint(self, scoped_pill_nav: bool = False) -> None:
         if not self.is_mounted:
+            return
+        if scoped_pill_nav and self._chrome_painted and self._view_mode == "pills" and self.report is not None:
+            self._paint_pills_and_detail()
             return
         self.set_class(self._view_mode == "raw", "raw-mode")
         self.set_class(self._naming_open, "naming-open")
@@ -817,6 +897,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
             footer.update(Text(nav_hint, style=th.s_45))
 
         if self.report is None:
+            self._chrome_painted = False
             header.update(Text(f"SESSION X-RAY · {self.agent_id}", style=th.s_strong))
             detail.update(Text("loading session context…", style=th.s_45))
             lay_w.update(Text(""))
@@ -895,14 +976,10 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         if self._view_mode == "pills":
             pw = max(24, pills_w.size.width or 72)
             ph = max(6, pills_w.size.height or 28)
-            layout = layout_pill_wall(
-                self._pills_by_stratum.get(self.layer_key, []),
-                pw,
-                filter_mode=self._filter_mode,
-            )
-            self._last_layout = layout
+            layout = self._ensure_layout()
             trk, tot = counts.get(self.layer_key, (0, 0))
             lbl = cur.label.upper() if cur else self.layer_key.upper()
+            self._pill_hdr_meta = (self.layer_key, self._pills_version, lbl, trk, tot)
             hdr = f"{lbl} PILLS  {trk}/{tot} ● tracked  [{self._filter_mode}]"
             wall_text, eff_scroll = render_pill_wall(
                 layout,
@@ -921,6 +998,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
             pills_w.update(wall_text)
         else:
             self._last_layout = None
+            self._layout_cache_key = None
 
         dw, dh = max(20, detail.size.width or 48), max(8, detail.size.height or 24)
         selected_pill = self._selected_pill()
@@ -942,6 +1020,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
             detail.update(
                 render_inspector(c, dw, dh, mode, th.bg, th.ink, th.ink_45, th.ink_16, scroll=self._detail_scroll)
             )
+        self._chrome_painted = True
 
     # ------------------------------------------------------------------ actions
     def action_pick_layer(self, key: str) -> None:
@@ -967,11 +1046,12 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         pill, stratum = self._find_pill_and_stratum(pill_id)
         if pill is None:
             return
+        same_layer = stratum == self.layer_key
         if stratum and stratum != self.layer_key:
             self.layer_key = stratum
             self._wall_scroll = 0
         self._select_pill_id(pill.pill_id)
-        self._paint()
+        self._paint(scoped_pill_nav=same_layer)
 
     def action_nav(self, direction: str) -> None:
         if self._naming_open:
@@ -981,7 +1061,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         if self._view_mode == "raw" or not vis:
             self.action_layer(-1 if d in ("up", "left") else 1)
             return
-        layout = self._last_layout or self._ensure_layout()
+        layout = self._ensure_layout()
         if not layout.placed:
             self.action_layer(-1 if d in ("up", "left") else 1)
             return
@@ -989,11 +1069,11 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         if d in ("left", "right"):
             if nxt and nxt != self._selected_pill_id:
                 self._select_pill_id(nxt)
-                self._paint()
+                self._paint(scoped_pill_nav=True)
             return
         if nxt and nxt != self._selected_pill_id:
             self._select_pill_id(nxt)
-            self._paint()
+            self._paint(scoped_pill_nav=True)
             return
         self.action_layer(-1 if d == "up" else 1)
 
@@ -1048,6 +1128,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
             pin=pin,
             agent_id=self.agent_id,
         )
+        self._pills_version += 1
         self._mutated = True
         self._invalidate_caches()
         return node
@@ -1066,6 +1147,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         if name is not None:
             normalized = normalize_block_name(name, max_words=12, max_chars=120, allow_spaces=True)
             self._custom_block_name = normalized or None
+            self._pills_version += 1
             self._close_name_input()
             if pill is not None and normalized:
                 node = self._track_pill_obj(pill, custom_name=normalized)
@@ -1139,6 +1221,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
         if pill.tracked_node_id and hasattr(lake, "pin_concept"):
             node = lake.pin_concept(pill.tracked_node_id, pinned=target_pin)
             pill.pinned = bool(node.pinned)
+            self._pills_version += 1
             self._mutated = True
             self._invalidate_caches()
             state = "Pinned" if pill.pinned else "Unpinned"
@@ -1174,6 +1257,7 @@ class SessionXRayScreen(ModalScreen[Optional[str]]):
                         },
                     )
                     pill.fidelity = new_fid
+                    self._pills_version += 1
                     self._mutated = True
                     self._invalidate_caches()
                     self._status_note = f"Fidelity '{pill.tracked_name}' -> {new_fid}"

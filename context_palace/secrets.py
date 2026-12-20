@@ -19,27 +19,33 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _GATEWAY_MOD = None
+_GATEWAY_MISS_ENV: Optional[str] = None
 
 
 def _load_gateway():
     """Import zero_exposure_secret_gateway.core from env or sibling checkout if needed."""
-    global _GATEWAY_MOD
+    global _GATEWAY_MOD, _GATEWAY_MISS_ENV
     if _GATEWAY_MOD is not None:
         return _GATEWAY_MOD
+
+    env_path = os.environ.get("ZERO_EXPOSURE_GATEWAY_PATH", "").strip()
+    if _GATEWAY_MISS_ENV is not None and _GATEWAY_MISS_ENV == env_path:
+        return None
 
     try:
         from zero_exposure_secret_gateway import core as gw_core
         _GATEWAY_MOD = gw_core
+        _GATEWAY_MISS_ENV = None
         return _GATEWAY_MOD
     except ModuleNotFoundError:
         pass
 
     candidates: List[Path] = []
-    env_path = os.environ.get("ZERO_EXPOSURE_GATEWAY_PATH", "").strip()
     if env_path:
         candidates.append(Path(env_path).expanduser())
     here = Path(__file__).resolve()
-    candidates.append(here.parents[2] / "zero-exposure-secret-gateway")
+    for parent in here.parents[2:5]:
+        candidates.append(parent / "zero-exposure-secret-gateway")
     candidates.append(Path.home() / "dev" / "zero-exposure-secret-gateway")
 
     for cand in candidates:
@@ -50,9 +56,11 @@ def _load_gateway():
             try:
                 from zero_exposure_secret_gateway import core as gw_core
                 _GATEWAY_MOD = gw_core
+                _GATEWAY_MISS_ENV = None
                 return _GATEWAY_MOD
             except Exception:
                 continue
+    _GATEWAY_MISS_ENV = env_path
     return None
 
 

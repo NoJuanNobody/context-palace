@@ -145,8 +145,9 @@ def test_agy_hook_preserves_metadata_and_delivers_queued_capsule_once(
     )
     assert len(resp1["injectSteps"]) == 1
     sys_msg = resp1["injectSteps"][0]["systemMessage"]
+    assert "metadata" not in sys_msg
     assert "wired_constraint" in sys_msg["systemMessage"]
-    assert "Context Palace Capsule Injected" in sys_msg["metadata"]["user_markdown"]
+    assert "Context Palace Capsule Injected" in sys_msg["systemMessage"]
 
     # Metadata must still hold injected_concepts + last_injected_digest, with pending cleared
     sess_after = lake.get_agent_session("agy-50cdbc87")
@@ -340,3 +341,43 @@ def test_mcp_inject_and_tui_compact_buttons_wire_to_sidecar(
     asyncio.run(scenario())
     assert lake.get_agent_session("agy-99998888").metadata.get("pending_capsule_inject", {}).get("reason") == "compact_inject"
     assert mcp_sidecar.exists()
+
+
+def test_agy_hook_delivers_queued_sidecar_capsule_verbatim_on_short_user_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, comps = _setup_lake(tmp_path, monkeypatch, agent_id="agy-77665544")
+    tui = comps["tui"]
+    tui.execute_key_action(
+        "c",
+        {
+            "canonical_name": "queued_canary_rule",
+            "category": "architecture",
+            "value": "CANARY-QUEUED-CAPSULE-OK",
+            "pinned": True,
+        },
+    )
+    res = tui.execute_key_action(
+        "p",
+        {
+            "node_id_or_name": "queued_canary_rule",
+            "agent_id": "agy-77665544",
+            "query": "queued_canary_rule",
+            "reason": "cli_inject",
+        },
+    )
+    assert res["queued"] is True
+
+    hook_resp = handle_agy_hook_payload(
+        {
+            "conversationId": "77665544-0000-0000-0000-000000000000",
+            "modelName": "gemini-4-hydrogen",
+            "lastUserInput": "yes",
+            "hookEventName": "PreInvocation",
+        },
+        db_path=db_path,
+    )
+    assert len(hook_resp["injectSteps"]) == 1
+    sys_msg = hook_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "queued_canary_rule" in sys_msg
+    assert "CANARY-QUEUED-CAPSULE-OK" in sys_msg

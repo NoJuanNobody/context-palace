@@ -55,8 +55,8 @@ class ContextPalaceMCPServer:
                 "name": "context_query",
                 "description": (
                     "Proactive pull subgraph query across the Federated Context Lake. "
-                    "Scores concepts by vector similarity, keyword match, confidence, and pinned priority, "
-                    "then expands multi-hop edges."
+                    "Scores concepts using Okapi BM25, 64-dim cosine similarity, Personalized PageRank "
+                    "(GraphRAG), confidence, and pinned priority, then expands multi-hop edges."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -78,6 +78,27 @@ class ContextPalaceMCPServer:
                         "as_of": {
                             "type": ["number", "null"],
                             "description": "Optional historical Unix timestamp for bitemporal point-in-time query.",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["hybrid", "bm25", "graphrag", "fts5", "cosine"],
+                            "description": "Retrieval scoring mode (hybrid, bm25, graphrag, fts5, or cosine).",
+                            "default": "hybrid",
+                        },
+                        "k1": {
+                            "type": "number",
+                            "description": "BM25 term-frequency saturation parameter k1 (default 1.2).",
+                            "default": 1.2,
+                        },
+                        "b": {
+                            "type": "number",
+                            "description": "BM25 length normalization parameter b (default 0.75).",
+                            "default": 0.75,
+                        },
+                        "include_pinned": {
+                            "type": "boolean",
+                            "description": "Whether pinned invariant concepts receive priority.",
+                            "default": True,
                         },
                     },
                     "required": ["query"],
@@ -363,6 +384,45 @@ class ContextPalaceMCPServer:
                             "required": ["agent_id", "pill_id"],
                         },
                     },
+                    {
+                        "name": "context_search",
+                        "description": (
+                            "Search Context Palace memory using Okapi BM25 (SQLite FTS5 or in-memory BM25) "
+                            "and GraphRAG (Personalized PageRank, multi-hop paths, community clustering, "
+                            "and optional chat_turns search)."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Search query text."},
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["hybrid", "bm25", "graphrag", "fts5", "cosine"],
+                                    "default": "hybrid",
+                                    "description": "Retrieval strategy: hybrid, bm25, graphrag, fts5, or cosine.",
+                                },
+                                "top_k": {"type": "integer", "default": 8, "description": "Maximum seed results."},
+                                "hops": {
+                                    "type": ["integer", "null"],
+                                    "default": None,
+                                    "description": "Graph traversal depth (default: 0 for bm25/fts5, 1 otherwise).",
+                                },
+                                "k1": {"type": "number", "default": 1.2, "description": "Okapi BM25 k1 parameter."},
+                                "b": {"type": "number", "default": 0.75, "description": "Okapi BM25 b parameter."},
+                                "alpha": {
+                                    "type": "number",
+                                    "default": 0.85,
+                                    "description": "Personalized PageRank damping factor.",
+                                },
+                                "category": {"type": ["string", "null"], "description": "Optional category filter."},
+                                "as_of": {"type": ["number", "null"], "description": "Optional bitemporal timestamp."},
+                                "include_pinned": {"type": "boolean", "default": False},
+                                "include_turns": {"type": "boolean", "default": False},
+                                "include_tombstoned": {"type": "boolean", "default": False},
+                            },
+                            "required": ["query"],
+                        },
+                    },
                 ]
             )
         return tools
@@ -567,15 +627,22 @@ class ContextPalaceMCPServer:
             top_k = int(args.get("top_k", 8))
             hops = int(args.get("hops", 1))
             as_of = float(args["as_of"]) if args.get("as_of") is not None else None
+            mode = str(args.get("mode", "hybrid"))
+            k1 = float(args.get("k1", 1.2))
+            b = float(args.get("b", 0.75))
             nodes, edges = self.retriever.query_subgraph(
                 query=query,
                 top_k=top_k,
                 hops=hops,
                 as_of=as_of,
-                include_pinned= bool(args.get("include_pinned", True)),
+                include_pinned=bool(args.get("include_pinned", True)),
+                mode=mode,
+                k1=k1,
+                b=b,
             )
             return {
                 "query": query,
+                "mode": mode,
                 "top_k": top_k,
                 "hops": hops,
                 "as_of": as_of,
@@ -584,6 +651,31 @@ class ContextPalaceMCPServer:
                 "nodes": [n.to_dict() for n in nodes],
                 "edges": [e.to_dict() for e in edges],
             }
+
+        if name == "context_search":
+            query = str(args.get("query", ""))
+            mode = str(args.get("mode", "hybrid"))
+            top_k = int(args.get("top_k", 8))
+            hops = int(args["hops"]) if args.get("hops") is not None else None
+            as_of = float(args["as_of"]) if args.get("as_of") is not None else None
+            k1 = float(args.get("k1", 1.2))
+            b = float(args.get("b", 0.75))
+            alpha = float(args.get("alpha", 0.85))
+            res = self.retriever.search_memory(
+                query=query,
+                top_k=top_k,
+                hops=hops,
+                as_of=as_of,
+                include_pinned=bool(args.get("include_pinned", False)),
+                mode=mode,
+                k1=k1,
+                b=b,
+                alpha=alpha,
+                include_turns=bool(args.get("include_turns", False)),
+                category=args.get("category"),
+                include_tombstoned=bool(args.get("include_tombstoned", False)),
+            )
+            return res.to_dict()
 
         if name == "context_inject_capsule":
             agent_id = str(args.get("agent_id", "default_agent"))

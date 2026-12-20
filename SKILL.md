@@ -48,12 +48,16 @@ context-palace crud read --name "auth_strategy"
 context-palace crud update --name "auth_strategy" --value "Use Ed25519 + WebAuthn passkeys"
 context-palace crud delete --name "auth_strategy"
 
-# 5. Build and inject an adaptive Context Capsule fitted to an agent's model headroom
+# 5. Search memory with Okapi BM25, SQLite FTS5, and GraphRAG (Personalized PageRank + multi-hop paths)
+context-palace search "authentication middleware" --mode graphrag --hops 2 --k1 1.2 --b 0.75 --include-turns
+context-palace search "Ed25519" --mode bm25 --json
+
+# 6. Build and inject an adaptive Context Capsule fitted to an agent's model headroom
 context-palace inject --agent-id "agy-worker-1" --query "authentication middleware" --output .context_palace_capsule.md
 
-# 6. Bitemporal Time-Travel Snapshot
+# 7. Bitemporal Time-Travel Snapshot
 context-palace time-travel --as-of 1762970000.0
 
-# 7. Launch the JSON-RPC stdio MCP Server
+# 8. Launch the JSON-RPC stdio MCP Server
 context-palace mcp
 ```
