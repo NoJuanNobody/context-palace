@@ -58,6 +58,23 @@ context-palace tui --once --width 200
 # Launch the interactive Memory Palace TUI (Textual; `--classic` for the old prompt loop)
 context-palace tui
 
+# Launch the TUI with optional idle-timeout jellyfish screensaver (default: OFF / 0)
+context-palace tui --idle-screensaver 180
+
+# Launch the deep-sea jellyfish screensaver directly (press any key to exit)
+context-palace screensaver
+python -m context_palace screensaver --color-mode auto   # auto | truecolor | 256 | mono
+python -m context_palace screensaver --snapshot          # render one static frame and exit
+
 # Resolve context windows for specific models
 context-palace models gemini-4-argon gemini-2.5-pro claude-sonnet-4-5 gpt-4o qwen2.5-coder:32b
 ```
+
+## Deep-Sea Jellyfish Screensaver
+
+Context Palace includes a calming, layered-parallax bioluminescent jellyfish terminal screensaver (`context_palace/screensaver.py`):
+
+- **CLI launch:** `context-palace screensaver` or `python -m context_palace screensaver` (supports `--color-mode auto|truecolor|256|mono`, `--fps` capped at 30, `--snapshot`, and `--no-hint`).
+- **In-TUI launch:** Press `S` (Shift+S) or `Ctrl+J` from the Memory Palace TUI; press **any key** (or click) to dismiss and return to your exact prior screen and state.
+- **Optional idle auto-start (default OFF):** Pass `--idle-screensaver <seconds>` to `context-palace tui` or set `CONTEXT_PALACE_IDLE_SCREENSAVER=<seconds>`.
+- **Adaptive 30 FPS pacing & color fallback:** Automatically detects truecolor, xterm-256, and monochrome terminals (`NO_COLOR` / `TERM=dumb`) and dynamically adjusts frame intervals if render time spikes so the event loop stays responsive.
