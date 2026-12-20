@@ -3702,10 +3702,10 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         self._sync_theme()
         self.query_one("#block-detail-body").auto_links = False
         self.render_detail()
-        self.call_after_refresh(self.render_detail)
+        self.call_after_refresh(lambda: self.render_detail(reload_model=False))
 
     def on_resize(self, event: Any) -> None:
-        self.call_after_refresh(self.render_detail)
+        self.call_after_refresh(lambda: self.render_detail(reload_model=False))
 
     @property
     def theme_name(self) -> str:
@@ -3766,7 +3766,7 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
             capsule_preview=capsule_preview,
         )
 
-    def render_detail(self) -> None:
+    def render_detail(self, reload_model: bool = True) -> None:
         from context_palace.block_detail import render_block_detail
 
         if not self.is_mounted:
@@ -3774,7 +3774,8 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         self._sync_theme()
         mode = self.theme_name
         th = get_theme(mode)
-        self.model = self._load_model()
+        if reload_model or self.model is None:
+            self.model = self._load_model()
         if self.model is None:
             self.last_renderable = Text("Block no longer exists.", style=th.s_45)
             self.query_one("#block-detail-body", Static).update(self.last_renderable)
@@ -3819,7 +3820,7 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
     def action_switch_tab(self, tab_idx: int) -> None:
         self.active_tab = max(0, min(3, int(tab_idx)))
         self.status_note = ""
-        self.render_detail()
+        self.render_detail(reload_model=False)
 
     def action_switch_tab_next(self) -> None:
         self.action_switch_tab((self.active_tab + 1) % 4)
@@ -3830,14 +3831,14 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
             self.sel_event = -1
             self._turn_focused = False
             self.status_note = ""
-            self.render_detail()
+            self.render_detail(reload_model=False)
 
     def action_next_lane(self) -> None:
         if self.model and self.model.lanes:
             self.sel_lane = (self.sel_lane + 1) % len(self.model.lanes)
             self.sel_event = -1
             self._turn_focused = False
-            self.render_detail()
+            self.render_detail(reload_model=False)
 
     def action_select_event(self, li: int, ei: int) -> None:
         if self.model and self.model.lanes:
@@ -3847,13 +3848,13 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
                 self.sel_event = max(0, min(int(ei), len(lane.events) - 1))
                 self._turn_focused = True
             self.status_note = ""
-            self.render_detail()
+            self.render_detail(reload_model=False)
 
     def action_select_revision(self, idx: int) -> None:
         if self.model and self.model.revisions:
             self.focus_rev = max(0, min(int(idx), len(self.model.revisions) - 1))
             self.status_note = ""
-            self.render_detail()
+            self.render_detail(reload_model=False)
 
     def action_nav(self, direction: str) -> None:
         if self.model is None:
@@ -3885,7 +3886,7 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
                 delta = -1 if direction == "up" else 1
                 self.focus_rel = (self.focus_rel + delta) % total_rels
         self.status_note = ""
-        self.render_detail()
+        self.render_detail(reload_model=False)
 
     # ------------------------------------------------------------------ block actions
     def action_toggle_theme(self) -> None:
@@ -3893,7 +3894,7 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
             self.tui.execute_key_action("k", {})
         except Exception:
             self.tui.theme_mode = "light" if self.theme_name == "dark" else "dark"
-        self.render_detail()
+        self.render_detail(reload_model=False)
 
     def action_cycle_target(self) -> None:
         if self.model and self.model.wells:
