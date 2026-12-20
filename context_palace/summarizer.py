@@ -203,11 +203,12 @@ def _strip_prompt_wrappers(text: str) -> str:
     return s
 
 
-def clean_sentence_preview(text: str, max_len: int = 84) -> str:
+def clean_sentence_preview(text: str, max_len: int = 84, _already_scrubbed: bool = False) -> str:
     """Clean a raw prompt or value into a single readable line (set max_len<=0 for untruncated)."""
     if not text:
         return ""
-    s = scrub_text(_strip_prompt_wrappers(text))
+    stripped = _strip_prompt_wrappers(text)
+    s = stripped if _already_scrubbed else scrub_text(stripped)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", "", s)
     s = re.sub(r"[*`]", "", s)
@@ -313,8 +314,8 @@ def summarize_concept(
         return {"short_topic": short_topic, "plain_english": scrub_text(plain), "full_clean": scrub_text(plain)}
 
     name_clean = re.sub(r"[_/\-]+", " ", canonical_name or "").strip()
-    full_clean = clean_sentence_preview(active_value or summary or "", max_len=0)
-    val_clean = clean_sentence_preview(active_value or summary or "", max_len=80)
+    full_clean = clean_sentence_preview(active_value or summary or "", max_len=0, _already_scrubbed=True)
+    val_clean = clean_sentence_preview(active_value or summary or "", max_len=80, _already_scrubbed=True)
 
     # Check if active_value already starts with a "Topic — Detail" separator
     if " — " in val_clean:
@@ -362,7 +363,7 @@ def summarize_concept(
     if val_clean and val_clean.lower() != name_clean.lower():
         plain = val_clean
     elif summary:
-        plain = clean_sentence_preview(summary, max_len=80)
+        plain = clean_sentence_preview(summary, max_len=80, _already_scrubbed=True)
     else:
         plain = short_topic
 

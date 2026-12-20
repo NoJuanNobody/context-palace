@@ -25,11 +25,12 @@ from rich.text import Text
 from textual._context import active_app
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.color import Color
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.css.query import NoMatches
 from textual.strip import Strip
-from textual.visual import RichVisual
+from textual.visual import RichVisual, Visual
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.blocks_commands import BlocksCommands
@@ -48,7 +49,9 @@ from context_palace.tui_view import (
     DARK_BG,
     DARK_INK,
     DARK_INK_16,
+    DARK_INK_28,
     DARK_INK_45,
+    DARK_INK_60,
     DashboardData,
     INK,
     INK_16,
@@ -56,7 +59,9 @@ from context_palace.tui_view import (
     LIGHT_BG,
     LIGHT_INK,
     LIGHT_INK_16,
+    LIGHT_INK_28,
     LIGHT_INK_45,
+    LIGHT_INK_60,
     STACK_BELOW_COLUMNS,
     ThemePalette,
     build_audit_pane,
@@ -67,6 +72,210 @@ from context_palace.tui_view import (
     build_windows_pane,
     get_theme,
 )
+
+_THEME_COLOR_PAIRS: Tuple[Tuple[Color, Color], ...] = (
+    (Color.parse(DARK_BG), Color.parse(LIGHT_BG)),
+    (Color.parse(DARK_INK), Color.parse(LIGHT_INK)),
+    (Color.parse(DARK_INK_60), Color.parse(LIGHT_INK_60)),
+    (Color.parse(DARK_INK_45), Color.parse(LIGHT_INK_45)),
+    (Color.parse(DARK_INK_28), Color.parse(LIGHT_INK_28)),
+    (Color.parse(DARK_INK_16), Color.parse(LIGHT_INK_16)),
+)
+_DARK_TO_LIGHT_COLORS: Dict[Color, Color] = {d: l for d, l in _THEME_COLOR_PAIRS}
+_LIGHT_TO_DARK_COLORS: Dict[Color, Color] = {l: d for d, l in _THEME_COLOR_PAIRS}
+_THEME_COLOR_KEYS: Tuple[str, ...] = (
+    "background",
+    "color",
+    "border_title_color",
+    "border_subtitle_color",
+    "scrollbar_color",
+    "scrollbar_color_hover",
+    "scrollbar_color_active",
+    "scrollbar_background",
+    "scrollbar_background_hover",
+    "scrollbar_background_active",
+)
+_THEME_BORDER_KEYS: Tuple[str, ...] = ("border_top", "border_right", "border_bottom", "border_left")
+_DARK_TO_LIGHT_HEX: Dict[str, str] = {
+    DARK_BG: LIGHT_BG,
+    DARK_INK: LIGHT_INK,
+    DARK_INK_60: LIGHT_INK_60,
+    DARK_INK_45: LIGHT_INK_45,
+    DARK_INK_28: LIGHT_INK_28,
+    DARK_INK_16: LIGHT_INK_16,
+}
+_LIGHT_TO_DARK_HEX: Dict[str, str] = {v: k for k, v in _DARK_TO_LIGHT_HEX.items()}
+
+
+def _recolor_strips(strips: List[Strip], is_light: bool) -> List[Strip]:
+    """Recolor cached Strips from dark->light or light->dark in <1ms without Rich Console.render()."""
+    hex_map = _DARK_TO_LIGHT_HEX if is_light else _LIGHT_TO_DARK_HEX
+    style_cache: Dict[Style, Style] = {}
+    out: List[Strip] = []
+    for st in strips:
+        new_segs: List[Segment] = []
+        for seg in st._segments:
+            s = seg.style
+            if s is None:
+                new_segs.append(seg)
+                continue
+            ns = style_cache.get(s)
+            if ns is None:
+                c_name = s.color.name if s.color else None
+                b_name = s.bgcolor.name if s.bgcolor else None
+                nc = hex_map.get(c_name, c_name) if c_name else None
+                nb = hex_map.get(b_name, b_name) if b_name else None
+                if nc != c_name or nb != b_name:
+                    ns = s + Style(color=nc, bgcolor=nb)
+                else:
+                    ns = s
+                style_cache[s] = ns
+            new_segs.append(Segment(seg.text, ns, seg.control))
+        out.append(Strip(new_segs, st.cell_length))
+    return out
+
+
+def _fast_swap_theme_rules(screen: Screen[Any], is_light: bool) -> None:
+    """Swap theme palette colors in-place when toggling light/dark after mount (no full stylesheet re-walk/reflow)."""
+    if not screen.is_mounted:
+        screen.set_class(is_light, "theme-light")
+        return
+    if screen.has_class("theme-light") == is_light:
+        return
+    cmap = _DARK_TO_LIGHT_COLORS if is_light else _LIGHT_TO_DARK_COLORS
+    screen.set_class(is_light, "theme-light", update=False)
+
+    def _swap_node(node: Any) -> None:
+        base = node.styles.base
+        rules = base._rules
+        changed = False
+        for k in _THEME_COLOR_KEYS:
+            val = rules.get(k)
+            if val is not None:
+                mapped = cmap.get(val)
+                if mapped is not None:
+                    rules[k] = mapped
+                    changed = True
+        for k in _THEME_BORDER_KEYS:
+            val = rules.get(k)
+            if isinstance(val, tuple) and len(val) == 2:
+                mapped = cmap.get(val[1])
+                if mapped is not None:
+                    rules[k] = (val[0], mapped)
+                    changed = True
+        if changed:
+            base._updates += 1
+        node.notify_style_update()
+        sc = getattr(node, "_styles_cache", None)
+        if sc is not None:
+            sc.clear()
+
+    for node in screen.walk_children(with_self=True):
+        _swap_node(node)
+        if getattr(node, "is_scrollable", False):
+            for sb_attr in ("_vertical_scrollbar", "_horizontal_scrollbar", "_scrollbar_corner"):
+                sb = getattr(node, sb_attr, None)
+                if sb is not None:
+                    _swap_node(sb)
+    screen.refresh(layout=False)
+
+class _StripListVisual(Visual):
+    """Lightweight Textual Visual backed directly by pre-built Strip rows."""
+
+    def __init__(self, strips: List[Strip], width: int) -> None:
+        self._strips = strips
+        self._width = max(1, width)
+        self._height = len(strips)
+
+    def get_optimal_width(self, rules: Any, container_width: int) -> int:
+        return self._width
+
+    def get_height(self, rules: Any, width: int) -> int:
+        return self._height
+
+    def render_strips(
+        self, width: int, height: int | None, style: Any, options: Any
+    ) -> List[Strip]:
+        return self._strips[:height] if height is not None else self._strips
+
+
+class _WellsStatic(Static):
+    """Static subclass for `#blocks-windows` that renders pre-built Strips without Text/Console."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__("", **kwargs)
+        self._lazy_text: Optional[Callable[[], Text]] = None
+        self._cached_text: Optional[Text] = None
+
+    def set_strips(
+        self,
+        strips: List[Strip],
+        width: int,
+        text_factory: Callable[[], Text],
+        *,
+        layout: Optional[bool] = None,
+    ) -> None:
+        self._lazy_text = text_factory
+        self._cached_text = None
+        need_layout = (len(strips) != self.size.height or width != self.size.width) if layout is None else layout
+        self.update(_StripListVisual(strips, width), layout=need_layout)
+
+    @property
+    def content(self) -> Any:
+        if self._cached_text is None and self._lazy_text is not None:
+            self._cached_text = self._lazy_text()
+        return self._cached_text if self._cached_text is not None else super().content
+
+
+class _CachedRichVisual(RichVisual):
+    """Cache Rich line-strip rendering across Textual's get_height() and render_strips()."""
+
+    def __init__(
+        self,
+        widget: Static,
+        renderable: Any,
+        *,
+        cached_strips: Optional[List[Strip]] = None,
+        cached_width: Optional[int] = None,
+    ) -> None:
+        super().__init__(widget, renderable)
+        self._cached_width: Optional[int] = cached_width
+        self._cached_style: Any = None
+        self._cached_strips: Optional[List[Strip]] = cached_strips
+        self._precolored: bool = cached_strips is not None
+
+    def _build_strips(self, width: int, rich_style: Any) -> List[Strip]:
+        if self._cached_strips is not None and self._cached_width == width:
+            if self._precolored or self._cached_style == rich_style:
+                return self._cached_strips
+        app = active_app.get()
+        console = app.console
+        opts = app.console_options.update(highlight=False, width=width, height=None)
+        post = self._widget.post_render(self._renderable, rich_style)
+        segments = console.render(post, opts.update_width(width))
+        strips = [
+            Strip(line)
+            for line in Segment.split_and_crop_lines(
+                segments, width, include_new_lines=False, pad=False
+            )
+        ]
+        self._cached_width = width
+        self._cached_style = rich_style
+        self._cached_strips = strips
+        self._precolored = False
+        return strips
+
+    def get_height(self, rules: Any, width: int) -> int:
+        vstyle = getattr(self._widget, "visual_style", None)
+        rich_style = vstyle.rich_style if vstyle is not None else self._widget.rich_style
+        return len(self._build_strips(width, rich_style))
+
+    def render_strips(
+        self, width: int, height: Optional[int], style: Any, options: Any
+    ) -> List[Strip]:
+        strips = self._build_strips(width, style.rich_style)
+        return strips[:height] if height is not None else strips
+
 
 Field = Tuple[str, str, str]  # (key, label, default)
 
@@ -1856,7 +2065,7 @@ class BlocksScreen(Screen[None]):
                 with VerticalScroll(classes="bpane", id="blocks-lake-pane"):
                     yield LakeWallWidget(id="blocks-lake")
                 with Vertical(classes="bpane", id="blocks-win-pane"):
-                    yield Static(id="blocks-windows")
+                    yield _WellsStatic(id="blocks-windows")
             yield Static(id="blocks-inspector")
             yield Static(id="blocks-footer")
         yield PeekCard(id="blocks-peek")
@@ -1922,7 +2131,7 @@ class BlocksScreen(Screen[None]):
         return getattr(self.tui, "theme_mode", "dark")
 
     def _sync_theme(self) -> None:
-        self.set_class(self.theme_name == "light", "theme-light")
+        _fast_swap_theme_rules(self, self.theme_name == "light")
 
     # ------------------------------------------------------------------ data
     def _recompute_block_caches(self) -> None:
@@ -1961,7 +2170,7 @@ class BlocksScreen(Screen[None]):
             for ev in lake.list_conflict_events():
                 if now - float(ev.resolved_at or 0) < BLOCK_CONTESTED_SECONDS:
                     contested.add(ev.node_id)
-        self._all_blocks = build_blocks(nodes, contested, now=now, sort_by=self.sort_by)
+        self._all_blocks = build_blocks(nodes, contested, now=now, sort_by=self.sort_by, lazy_summary=True)
         self.blocks = (
             sort_blocks(self._all_blocks, sort_by=self.sort_by, kind_filter=self.kind_filter)
             if self.kind_filter
@@ -2318,16 +2527,24 @@ class BlocksScreen(Screen[None]):
             f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · {sort_desc} · ↓ consensus bedrock"
         )
 
-    def _render_wells(self, th: Any) -> None:
-        from context_palace.blocks import render_next_strip, render_wells, suggest_blocks_for_well
+    def _render_wells(self, th: Any, layout: Optional[bool] = None) -> None:
+        from context_palace.blocks import (
+            render_next_strip,
+            render_next_strip_segment_lines,
+            render_wells,
+            render_wells_segment_lines,
+            suggest_blocks_for_well,
+        )
 
         ww, wh = self._win_size()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
         by_name = self._by_name if len(self._by_name) == len(all_blocks) else {b.name: b for b in all_blocks}
         strata, strata_loading = self._strata_for(self.visible_wells())
+        win_widget = self.query_one("#blocks-windows", _WellsStatic)
         if wh >= 22 and all_blocks:
-            wells_txt = render_wells(
-                self.wells, by_name, ww, max(12, wh - 3),
+            wells_h = max(12, wh - 3)
+            seg_lines = render_wells_segment_lines(
+                self.wells, by_name, ww, wells_h,
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
                 strata=strata, strata_loading=strata_loading, offset=self.well_offset,
@@ -2342,24 +2559,80 @@ class BlocksScreen(Screen[None]):
                 suggested = (self._suggest_ranked[off:] + self._suggest_ranked[:off])[:3]
             else:
                 suggested = []
-            next_txt = render_next_strip(
-                suggested, tw, ww, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+            seg_lines.extend(
+                render_next_strip_segment_lines(
+                    suggested, tw, ww, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                )
             )
-            win_renderable = Text.assemble(wells_txt, "\n", next_txt)
+            strips = [Strip(line, ww) for line in seg_lines]
+
+            def _make_text(
+                wells=self.wells,
+                by_name=by_name,
+                ww=ww,
+                wells_h=wells_h,
+                mode=self.theme_name,
+                bg=th.bg,
+                ink=th.ink,
+                ink45=th.ink_45,
+                ink16=th.ink_16,
+                target_key=self.target_key,
+                ghost=self.grabbed,
+                strata=strata,
+                strata_loading=strata_loading,
+                offset=self.well_offset,
+                suggested=suggested,
+                tw=tw,
+            ) -> Text:
+                wells_txt = render_wells(
+                    wells, by_name, ww, wells_h, mode, bg, ink, ink45, ink16,
+                    target_key=target_key, ghost=ghost,
+                    strata=strata, strata_loading=strata_loading, offset=offset,
+                )
+                next_txt = render_next_strip(suggested, tw, ww, mode, bg, ink, ink45, ink16)
+                return Text.assemble(wells_txt, "\n", next_txt)
+
+            win_widget.set_strips(strips, ww, _make_text, layout=layout)
         else:
-            win_renderable = render_wells(
+            seg_lines = render_wells_segment_lines(
                 self.wells, by_name, ww, wh,
                 self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
                 target_key=self.target_key, ghost=self.grabbed,
                 strata=strata, strata_loading=strata_loading, offset=self.well_offset,
             )
-        self.query_one("#blocks-windows", Static).update(win_renderable)
+            strips = [Strip(line, ww) for line in seg_lines]
+
+            def _make_text_only(
+                wells=self.wells,
+                by_name=by_name,
+                ww=ww,
+                wh=wh,
+                mode=self.theme_name,
+                bg=th.bg,
+                ink=th.ink,
+                ink45=th.ink_45,
+                ink16=th.ink_16,
+                target_key=self.target_key,
+                ghost=self.grabbed,
+                strata=strata,
+                strata_loading=strata_loading,
+                offset=self.well_offset,
+            ) -> Text:
+                return render_wells(
+                    wells, by_name, ww, wh, mode, bg, ink, ink45, ink16,
+                    target_key=target_key, ghost=ghost,
+                    strata=strata, strata_loading=strata_loading, offset=offset,
+                )
+
+            win_widget.set_strips(strips, ww, _make_text_only, layout=layout)
         self.query_one("#blocks-win-pane").border_subtitle = self.pager_text()
 
-    def _render_header(self, th: Any) -> None:
-        self.query_one("#blocks-header", Static).update(self._header(th))
+    def _render_header(self, th: Any, layout: Optional[bool] = None) -> None:
+        w = self.query_one("#blocks-header", Static)
+        need_layout = (w.size.height == 0) if layout is None else layout
+        w.update(_CachedRichVisual(w, self._header(th)), layout=need_layout)
 
-    def _render_inspector(self, th: Any) -> None:
+    def _render_inspector(self, th: Any, layout: Optional[bool] = None) -> None:
         insp = self.query_one("#blocks-inspector", Static)
         if self.grabbed is not None:
             insp.border_title = "DROP PREVIEW"
@@ -2367,10 +2640,13 @@ class BlocksScreen(Screen[None]):
         else:
             insp.border_title = "SELECTED"
             insp.border_subtitle = "⏎ open · space grab · s summary · p pin"
-        insp.update(self._inspector(th))
+        need_layout = (insp.size.height == 0) if layout is None else layout
+        insp.update(_CachedRichVisual(insp, self._inspector(th)), layout=need_layout)
 
-    def _render_footer(self, th: Any) -> None:
-        self.query_one("#blocks-footer", Static).update(self._footer(th))
+    def _render_footer(self, th: Any, layout: Optional[bool] = None) -> None:
+        w = self.query_one("#blocks-footer", Static)
+        need_layout = (w.size.height == 0) if layout is None else layout
+        w.update(self._footer(th), layout=need_layout)
 
     def render_all(self) -> None:
         if not self.is_mounted:
@@ -2404,13 +2680,14 @@ class BlocksScreen(Screen[None]):
         self.call_after_refresh(self._place_peek)
 
     def _place_peek(self) -> None:
-        from context_palace.blocks import brick_rect
+        from context_palace.blocks import brick_rect, ensure_summary_tokens
         from context_palace.inspector import inspector_from_block
 
         b = self.selected_block()
         if b is None or self.grabbed is not None or self._mouse_dragging or not self._peek_enabled:
             self._hide_peek()
             return
+        ensure_summary_tokens(b)
         ci, bi = self.sel
         pane = self.query_one("#blocks-lake-pane")
         area = pane.content_region
@@ -2503,11 +2780,12 @@ class BlocksScreen(Screen[None]):
     def _inspector(self, th: Any) -> Any:
         import time as _time
         from context_palace.block_detail import fmt_dt
-        from context_palace.blocks import GLYPH, KIND_COLORS, drop_preview, fmt_age, fmt_tokens
+        from context_palace.blocks import GLYPH, KIND_COLORS, drop_preview, ensure_summary_tokens, fmt_age, fmt_tokens
 
         b = self.grabbed or self.selected_block()
         if b is None:
             return Text("Nothing selected — the lake is empty or filtered out ([f] to change filter).", style=th.s_45)
+        ensure_summary_tokens(b)
         gc = KIND_COLORS[self.theme_name][b.kind][4]
         shape, cat_label = get_category_shape(b.category)
         meta = self._get_block_meta(b.node_id)
@@ -3015,10 +3293,10 @@ class BlocksScreen(Screen[None]):
         th = get_theme(self.theme_name)
         self._sync_theme()
         self._render_lake(th, relayout=False)
-        self._render_wells(th)
-        self._render_header(th)
-        self._render_inspector(th)
-        self._render_footer(th)
+        self._render_wells(th, layout=False)
+        self._render_header(th, layout=False)
+        self._render_inspector(th, layout=False)
+        self._render_footer(th, layout=False)
         self._place_peek()
 
     def action_back(self) -> None:
@@ -3726,7 +4004,7 @@ class BlockDetailScreen(ModalScreen[Optional[str]]):
         return getattr(self.tui, "theme_mode", "dark")
 
     def _sync_theme(self) -> None:
-        self.set_class(self.theme_name == "light", "theme-light")
+        _fast_swap_theme_rules(self, self.theme_name == "light")
 
     def _modal_dims(self) -> Tuple[int, int]:
         try:
@@ -4353,6 +4631,7 @@ class ContextPalaceApp(App[None]):
         self.refresh_seconds = self.REFRESH_SECONDS if refresh_seconds is None else refresh_seconds
         self.last_data: Any = None
         self.pane_renderables: Dict[str, Any] = {}
+        self._theme_pane_cache: Dict[Tuple[Any, ...], Tuple[Any, _CachedRichVisual]] = {}
         self._sync_lock = threading.Lock()
         self._sync_in_flight: bool = False
         self._sync_closed: bool = False
@@ -4555,7 +4834,7 @@ class ContextPalaceApp(App[None]):
 
     def _sync_theme_class(self) -> None:
         mode = getattr(self.tui, "theme_mode", "dark")
-        self.screen.set_class(mode == "light", "theme-light")
+        _fast_swap_theme_rules(self.screen, mode == "light")
 
     def _apply_breakpoint(self, width: int) -> None:
         grid = self.query_one("#grid")
@@ -4563,71 +4842,79 @@ class ContextPalaceApp(App[None]):
 
     # -------------------------------------------------------------- live data
     _ALL_PANES: Tuple[str, ...] = ("header", "windows", "lake", "graph", "audit", "statusbar")
+    _CachedRichVisual = _CachedRichVisual
 
-    class _CachedRichVisual(RichVisual):
-        """Cache Rich line-strip rendering across Textual's get_height() and render_strips()."""
-
-        def __init__(self, widget: Static, renderable: Any) -> None:
-            super().__init__(widget, renderable)
-            self._cached_width: Optional[int] = None
-            self._cached_style: Any = None
-            self._cached_strips: Optional[List[Strip]] = None
-
-        def _build_strips(self, width: int, rich_style: Any) -> List[Strip]:
-            if (
-                self._cached_strips is not None
-                and self._cached_width == width
-                and self._cached_style == rich_style
-            ):
-                return self._cached_strips
-            app = active_app.get()
-            console = app.console
-            opts = app.console_options.update(highlight=False, width=width, height=None)
-            post = self._widget.post_render(self._renderable, rich_style)
-            segments = console.render(post, opts.update_width(width))
-            strips = [
-                Strip(line)
-                for line in Segment.split_and_crop_lines(
-                    segments, width, include_new_lines=False, pad=False
-                )
-            ]
-            self._cached_width = width
-            self._cached_style = rich_style
-            self._cached_strips = strips
-            return strips
-
-        def get_height(self, rules: Any, width: int) -> int:
-            vstyle = getattr(self._widget, "visual_style", None)
-            rich_style = vstyle.rich_style if vstyle is not None else self._widget.rich_style
-            return len(self._build_strips(width, rich_style))
-
-        def render_strips(
-            self, width: int, height: Optional[int], style: Any, options: Any
-        ) -> List[Strip]:
-            strips = self._build_strips(width, style.rich_style)
-            return strips[:height] if height is not None else strips
-
-    def _apply_dashboard_data(self, data: DashboardData, panes: Optional[Sequence[str]] = None) -> None:
+    def _apply_dashboard_data(
+        self,
+        data: DashboardData,
+        panes: Optional[Sequence[str]] = None,
+        *,
+        layout: bool = True,
+    ) -> None:
         target_panes = self._ALL_PANES if panes is None else tuple(panes)
+        data_id = id(data)
+        if getattr(self, "_theme_pane_data_id", None) != data_id:
+            self._theme_pane_cache.clear()
+            self._theme_pane_data_id = data_id
+        theme_mode = getattr(data, "theme_mode", "dark")
+        sort_order = getattr(data, "graph_sort_order", "pinned_recent")
+        w_sz, h_sz = self.size.width, self.size.height
+
         for widget_id in target_panes:
+            sort_part = sort_order if widget_id == "graph" else ""
+            cache_key = (widget_id, theme_mode, sort_part, w_sz, h_sz)
+            if widget_id != "audit" and cache_key in self._theme_pane_cache:
+                renderable, visual = self._theme_pane_cache[cache_key]
+                self.pane_renderables[widget_id] = renderable
+                try:
+                    widget = self.query_one(f"#{widget_id}", Static)
+                    widget.update(visual, layout=layout)
+                except NoMatches:
+                    pass
+                continue
+            if widget_id in ("windows", "lake", "graph", "statusbar"):
+                other_mode = "light" if theme_mode == "dark" else "dark"
+                other_key = (widget_id, other_mode, sort_part, w_sz, h_sz)
+                other_entry = self._theme_pane_cache.get(other_key)
+                if other_entry is not None:
+                    other_renderable, other_visual = other_entry
+                    if other_visual._cached_strips is not None and other_visual._cached_width is not None:
+                        try:
+                            widget = self.query_one(f"#{widget_id}", Static)
+                            recolored = _recolor_strips(other_visual._cached_strips, theme_mode == "light")
+                            visual = self._CachedRichVisual(
+                                widget,
+                                other_renderable,
+                                cached_strips=recolored,
+                                cached_width=other_visual._cached_width,
+                            )
+                            self.pane_renderables[widget_id] = other_renderable
+                            self._theme_pane_cache[cache_key] = (other_renderable, visual)
+                            widget.update(visual, layout=layout)
+                            continue
+                        except NoMatches:
+                            pass
             if widget_id == "header":
-                renderable: Any = build_header(data)
+                renderable = build_header(data)
             elif widget_id == "windows":
-                renderable = build_windows_pane(data)
+                renderable = build_windows_pane(data, max_sessions=8)
             elif widget_id == "lake":
-                renderable = build_lake_pane(data)
+                renderable = build_lake_pane(data, max_sessions=6)
             elif widget_id == "graph":
-                renderable = build_graph_pane(data, max_roots=12)
+                renderable = build_graph_pane(data, max_roots=9)
             elif widget_id == "audit":
                 renderable = build_audit_pane(data)
             elif widget_id == "statusbar":
-                renderable = build_status_bar(data, width=self.size.width)
+                renderable = build_status_bar(data, width=w_sz)
             else:
                 continue
             self.pane_renderables[widget_id] = renderable
             try:
                 widget = self.query_one(f"#{widget_id}", Static)
-                widget.update(self._CachedRichVisual(widget, renderable))
+                visual = self._CachedRichVisual(widget, renderable)
+                if widget_id != "audit":
+                    self._theme_pane_cache[cache_key] = (renderable, visual)
+                widget.update(visual, layout=layout)
             except NoMatches:  # the Blocks screen (or a modal) is on top; it renders itself
                 pass
 
@@ -4842,7 +5129,7 @@ class ContextPalaceApp(App[None]):
             self.last_data.last_output = list(self.tui.last_output)
             self.last_data.size = (self.size.width, self.size.height)
             self._sync_theme_class()
-            self._apply_dashboard_data(self.last_data)
+            self._apply_dashboard_data(self.last_data, layout=False)
         else:
             self.refresh_panes()
 

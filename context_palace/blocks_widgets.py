@@ -110,7 +110,16 @@ class PeekCard(Static):
         width = max(30, min(PEEK_WIDTH, sw - 2))
         height = min(inspector_height(content, width, compact=True), max(6, sh - 2))
         th = get_theme(mode)
-        self.update(render_inspector(content, width, height, mode, th.bg, th.ink, th.ink_45, th.ink_16, compact=True))
+        size_unchanged = (
+            self.styles.width is not None
+            and self.styles.width.value == width
+            and self.styles.height is not None
+            and self.styles.height.value == height
+        )
+        self.update(
+            render_inspector(content, width, height, mode, th.bg, th.ink, th.ink_45, th.ink_16, compact=True),
+            layout=not size_unchanged,
+        )
         x, y = place_card(brick, width, height, sw, sh, bounds)
         if self.styles.width is None or self.styles.width.value != width:
             self.styles.width = width

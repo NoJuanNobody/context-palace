@@ -232,12 +232,22 @@ def _summary_tokens_for(
         _SUMMARY_TLS.pending = None
 
 
+def ensure_summary_tokens(block: Block) -> int:
+    """Compute and cache `block.summary_tokens` lazily when needed."""
+    if block.summary_tokens <= 0:
+        block.summary_tokens = _summary_tokens_for(
+            block.name, block.category, block.value, block.summary
+        )
+    return block.summary_tokens
+
+
 def build_blocks(
     nodes: Iterable[Any],
     conflicted_node_ids: Optional[Set[str]] = None,
     now: Optional[float] = None,
     kind_filter: Optional[str] = None,
     sort_by: str = "recent",
+    lazy_summary: bool = False,
 ) -> List[Block]:
     """Concepts → blocks, ordered by ``sort_by`` ('recent', 'color', 'pinned', 'tokens')."""
     now = time.time() if now is None else now
@@ -255,6 +265,7 @@ def build_blocks(
         text = " ".join(x for x in (n.canonical_name, n.active_value, getattr(n, "summary", "")) if x)
         updated = float(n.updated_at or n.created_at or 0.0)
         hot = bool(n.pinned or is_conf or (now - updated) < HOT_SECONDS)
+        sum_toks = 0 if lazy_summary else _summary_tokens_for(cname, cat, active_val, summary_str)
         out.append(
             Block(
                 node_id=n.node_id,
@@ -268,7 +279,7 @@ def build_blocks(
                 hot=hot,
                 value=n.active_value or "",
                 summary=getattr(n, "summary", "") or "",
-                summary_tokens=_summary_tokens_for(cname, cat, active_val, summary_str),
+                summary_tokens=sum_toks,
             )
         )
     return sort_blocks(out, sort_by=sort_by)
@@ -372,6 +383,25 @@ class CellGrid:
     def fill(self, x: int, y: int, w: int, h: int, style: Style, char: str = " ") -> None:
         for yy in range(y, y + h):
             self.put(x, yy, char * max(0, w), style)
+
+    def to_segment_lines(self) -> List[List[Segment]]:
+        """Convert the grid directly into per-row Rich Segment lists (no Text/Console overhead)."""
+        lines: List[List[Segment]] = []
+        for y in range(self.h):
+            row_ch = self.ch[y]
+            row_st = self.st[y]
+            segs: List[Segment] = []
+            run_start = 0
+            run_style = row_st[0]
+            for x in range(1, self.w):
+                st = row_st[x]
+                if st is not run_style and st != run_style:
+                    segs.append(Segment("".join(row_ch[run_start:x]), run_style))
+                    run_start = x
+                    run_style = st
+            segs.append(Segment("".join(row_ch[run_start:]), run_style))
+            lines.append(segs)
+        return lines
 
     def to_text(self) -> Text:
         out = Text(no_wrap=True, overflow="crop")
@@ -772,7 +802,7 @@ def well_viewport(n_wells: int, n_full: int, offset: int, target_index: Optional
     return max(0, min(offset, top))
 
 
-def render_wells(
+def _render_wells_grid(
     wells: Sequence[Well],
     blocks_by_name: Dict[str, Block],
     width: int,
@@ -788,13 +818,13 @@ def render_wells(
     strata: Optional[Dict[str, Sequence[StratumSeg]]] = None,
     strata_loading: Optional[Set[str]] = None,
     offset: int = 0,
-) -> Text:
+) -> CellGrid:
     """Wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
     warn = WARN[mode]
     g = CellGrid(width, height, Style(color=ink, bgcolor=bg))
     if not wells:
         g.put(1, 1, "(no live agent windows — launch `agy` or `claude`, then [m] refresh)", _st(ink45, bg))
-        return g.to_text()
+        return g
     # Narrow panes show fewer full wells (>= WELL_MIN_W cells each); the rest become compact rows.
     n_full = full_well_count(width, max_wells)
     offset = well_viewport(len(wells), n_full, offset, None)
@@ -938,13 +968,94 @@ def render_wells(
                 g.put(bar_x + bar_w + 6, yy, " COMPACT NOW ", _st(bg, ink, True, meta))
         if hidden:
             g.put(0, height - 1, f"+{hidden} more windows ([ ] cycle · w lists all)", _st(ink45, bg))
-    return g.to_text()
+    return g
+
+
+def render_wells(
+    wells: Sequence[Well],
+    blocks_by_name: Dict[str, Block],
+    width: int,
+    height: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+    target_key: Optional[str] = None,
+    ghost: Optional[Block] = None,
+    max_wells: int = 3,
+    strata: Optional[Dict[str, Sequence[StratumSeg]]] = None,
+    strata_loading: Optional[Set[str]] = None,
+    offset: int = 0,
+) -> Text:
+    """Wells as vertical stacks (fill = real utilisation, injected blocks on top) + compact rows for the rest."""
+    return _render_wells_grid(
+        wells,
+        blocks_by_name,
+        width,
+        height,
+        mode,
+        bg,
+        ink,
+        ink45,
+        ink16,
+        target_key=target_key,
+        ghost=ghost,
+        max_wells=max_wells,
+        strata=strata,
+        strata_loading=strata_loading,
+        offset=offset,
+    ).to_text()
+
+
+def render_wells_segment_lines(
+    wells: Sequence[Well],
+    blocks_by_name: Dict[str, Block],
+    width: int,
+    height: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+    target_key: Optional[str] = None,
+    ghost: Optional[Block] = None,
+    max_wells: int = 3,
+    strata: Optional[Dict[str, Sequence[StratumSeg]]] = None,
+    strata_loading: Optional[Set[str]] = None,
+    offset: int = 0,
+) -> List[List[Segment]]:
+    """Direct Segment-list rendering of the wells pane (bypasses Rich Text/Console)."""
+    return _render_wells_grid(
+        wells,
+        blocks_by_name,
+        width,
+        height,
+        mode,
+        bg,
+        ink,
+        ink45,
+        ink16,
+        target_key=target_key,
+        ghost=ghost,
+        max_wells=max_wells,
+        strata=strata,
+        strata_loading=strata_loading,
+        offset=offset,
+    ).to_segment_lines()
+
+
+def drop_token_cost(block: Block, summary: bool = False) -> int:
+    """Token footprint for dropping `block` at full or summary fidelity."""
+    if summary:
+        return ensure_summary_tokens(block) or block.tokens
+    return block.tokens
 
 
 def drop_preview(block: Block, well: Well, fidelity: str = "full") -> Tuple[str, bool]:
     """Human readout of what a drop would do to the target window (`fidelity` = "full" | "summary")."""
     summary = fidelity == "summary"
-    toks = (block.summary_tokens or block.tokens) if summary else block.tokens
+    toks = drop_token_cost(block, summary=summary)
     after = (well.used + toks) / well.max_tokens if well.max_tokens else 0.0
     fits = after < COMPACT_AT
     who = well.label or well.agent_id
@@ -974,7 +1085,12 @@ def suggest_blocks_for_well(
         return []
 
     def _score(b: Block) -> Tuple[int, int, int, float, float]:
-        fits = 1 if (well is None or b.tokens <= headroom or b.summary_tokens <= headroom) else 0
+        if well is None or b.tokens <= headroom:
+            fits = 1
+        elif headroom <= 0:
+            fits = 0
+        else:
+            fits = 1 if ensure_summary_tokens(b) <= headroom else 0
         return (
             1 if b.pinned else 0,
             fits,
@@ -989,7 +1105,7 @@ def suggest_blocks_for_well(
     return rotated[: max(1, limit)]
 
 
-def render_next_strip(
+def _render_next_strip_grid(
     suggested: Sequence[Block],
     target_well: Optional[Well],
     width: int,
@@ -998,7 +1114,7 @@ def render_next_strip(
     ink: str,
     ink45: str,
     ink16: str,
-) -> Text:
+) -> CellGrid:
     """Render the 3-row v3 `NEXT suggested for [k] ... [n] cycle · space grab` queue strip."""
     w = max(20, width)
     g = CellGrid(w, 3, Style(color=ink, bgcolor=bg))
@@ -1030,5 +1146,37 @@ def render_next_strip(
             meta=_click_meta("click_suggested", b.node_id),
         )
         x += bw + 1
-    return g.to_text()
+    return g
+
+
+def render_next_strip(
+    suggested: Sequence[Block],
+    target_well: Optional[Well],
+    width: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+) -> Text:
+    """Render the 3-row v3 `NEXT suggested for [k] ... [n] cycle · space grab` queue strip."""
+    return _render_next_strip_grid(
+        suggested, target_well, width, mode, bg, ink, ink45, ink16
+    ).to_text()
+
+
+def render_next_strip_segment_lines(
+    suggested: Sequence[Block],
+    target_well: Optional[Well],
+    width: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+) -> List[List[Segment]]:
+    """Direct Segment-list rendering of the NEXT queue strip."""
+    return _render_next_strip_grid(
+        suggested, target_well, width, mode, bg, ink, ink45, ink16
+    ).to_segment_lines()
 
