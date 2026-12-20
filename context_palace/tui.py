@@ -12,7 +12,7 @@ import inspect
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from rich.console import Console, Group  # type: ignore
@@ -337,9 +337,170 @@ class MemoryPalaceTUI:
         self.last_output: List[str] = []
         self._sessions_synced_at: float = 0.0
 
+    @staticmethod
+    def _clean_agent_sessions(raw: Sequence[AgentSession]) -> List[AgentSession]:
+        cleaned: List[AgentSession] = []
+        for s in raw:
+            tp = str(s.transcript_path or "")
+            if "/chunks/" in tp or "observer-sessions" in tp:
+                continue
+            if s.agent_id.startswith("session-") and s.harness_type == "conversation" and not tp:
+                continue
+            cleaned.append(s)
+        return cleaned
+
     def sync_sessions_now(self) -> List[AgentSession]:
         """Explicitly reconcile live OS agent sessions into the lake (may take ~1-3s)."""
         return self._fetch_agent_sessions(force_sync=True)
+
+    def discover_live_sessions_for_sync(
+        self,
+        existing_snapshot: Sequence[AgentSession],
+        limit: int = 24,
+    ) -> Tuple[Optional[List[AgentSession]], Dict[str, Dict[str, Any]]]:
+        """
+        Phase 1 (worker-thread, read-only) of two-phase thread-safe live-session sync.
+        Runs OS/transcript discovery and pre-extracts transcript topic summaries off the
+        UI thread without performing any SQLite reads or writes on `self.lake`.
+        """
+        from context_palace.model_registry import ModelContextRegistry
+        from context_palace.summarizer import extract_transcript_summary
+        from context_palace.window_identity import get_machine_identity, is_remote_session
+
+        discovered: Optional[List[AgentSession]] = None
+        if self.registry is not None and not isinstance(self.registry, ModelContextRegistry):
+            if hasattr(self.registry, "discover_local_agents"):
+                discovered = list(
+                    _call_compatible(
+                        self.registry.discover_local_agents,
+                        search_dirs=None,
+                        limit=limit,
+                        active_only=True,
+                    )
+                )
+        else:
+            db_path_str = str(getattr(self.lake, "db_path", "") or "")
+            default_db_str = os.path.expanduser("~/.context_palace/context_lake.db")
+            is_live_user_db = (
+                os.path.abspath(os.path.expanduser(db_path_str)) == os.path.abspath(default_db_str)
+                if db_path_str and db_path_str != ":memory:"
+                else False
+            )
+            local_host = get_machine_identity()["host"]
+            has_real_transcript_sessions = any(
+                not is_remote_session(s, local_host=local_host)
+                and s.transcript_path
+                and (
+                    ".gemini/antigravity-cli/brain" in str(s.transcript_path)
+                    or ".claude/projects" in str(s.transcript_path)
+                    or ".codex/sessions" in str(s.transcript_path)
+                )
+                for s in existing_snapshot
+            )
+            if not is_live_user_db and not has_real_transcript_sessions:
+                return None, {}
+            reg = self.registry if isinstance(self.registry, ModelContextRegistry) else ModelContextRegistry()
+            discovered = list(
+                _call_compatible(
+                    reg.discover_local_agents,
+                    search_dirs=None,
+                    limit=limit,
+                    active_only=True,
+                )
+            )
+
+        preextracted: Dict[str, Dict[str, Any]] = {}
+        for sess in discovered or ():
+            tp = getattr(sess, "transcript_path", None)
+            if not tp or not isinstance(tp, str) or tp in preextracted:
+                continue
+            if os.path.exists(tp):
+                try:
+                    preextracted[tp] = extract_transcript_summary(tp)
+                except Exception:
+                    pass
+
+        return discovered, preextracted
+
+    def apply_synced_sessions(
+        self,
+        discovered: Optional[List[AgentSession]],
+        preextracted_topics: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[AgentSession]:
+        """
+        Phase 2 (UI-thread, TOCTOU-safe) of two-phase thread-safe live-session sync.
+        Re-reads `self.lake.list_agent_sessions()` immediately before merging metadata and
+        pruning stale sessions so edits made during discovery are never clobbered.
+        """
+        from context_palace.model_registry import ModelContextRegistry
+        from context_palace.models import preserve_session_metadata
+        from context_palace.summarizer import sync_session_topics_to_lake
+        from context_palace.window_identity import (
+            enrich_session_metadata,
+            get_machine_identity,
+            is_remote_session,
+        )
+
+        existing: List[AgentSession] = []
+        if hasattr(self.lake, "list_agent_sessions"):
+            existing = list(self.lake.list_agent_sessions())
+        elif hasattr(self.lake, "get_agent_sessions"):
+            existing = list(self.lake.get_agent_sessions())
+
+        if discovered is None:
+            self._sessions_synced_at = time.monotonic()
+            return self._clean_agent_sessions(existing)
+
+        existing_by_id = {s.agent_id: s for s in existing}
+        live_by_id = {s.agent_id: s for s in discovered}
+        is_default_registry = self.registry is None or isinstance(self.registry, ModelContextRegistry)
+
+        local_host = get_machine_identity()["host"]
+
+        def _is_closed_local_transcript(sess: AgentSession) -> bool:
+            if is_remote_session(sess, local_host=local_host):
+                return False
+            tp = str(sess.transcript_path or "")
+            return (
+                ".gemini/antigravity-cli/brain" in tp
+                or ".claude/projects" in tp
+                or ".codex/sessions" in tp
+                or (bool(tp) and not os.path.exists(tp))
+            )
+
+        if is_default_registry:
+            for old_s in existing:
+                if old_s.agent_id not in live_by_id and _is_closed_local_transcript(old_s):
+                    if hasattr(self.lake, "delete_agent_session"):
+                        self.lake.delete_agent_session(old_s.agent_id)
+
+        result: List[AgentSession] = []
+        for s in discovered:
+            prev = existing_by_id.get(s.agent_id)
+            if prev is not None:
+                preserve_session_metadata(s, prev)
+            if is_default_registry:
+                enrich_session_metadata(s)
+            if hasattr(self.lake, "upsert_agent_session"):
+                self.lake.upsert_agent_session(s)
+            result.append(s)
+
+        for old_s in existing:
+            if old_s.agent_id not in live_by_id:
+                if not is_default_registry or not _is_closed_local_transcript(old_s):
+                    result.append(old_s)
+
+        try:
+            sync_session_topics_to_lake(
+                self.lake,
+                discovered,
+                preextracted_topics=preextracted_topics,
+            )
+        except Exception:
+            pass
+
+        self._sessions_synced_at = time.monotonic()
+        return self._clean_agent_sessions(result)
 
     def _fetch_agent_sessions(self, force_sync: bool = False) -> List[AgentSession]:
         raw: List[AgentSession] = []
@@ -368,15 +529,7 @@ class MemoryPalaceTUI:
                 except Exception:
                     pass
 
-        cleaned: List[AgentSession] = []
-        for s in raw:
-            tp = str(s.transcript_path or "")
-            if "/chunks/" in tp or "observer-sessions" in tp:
-                continue
-            if s.agent_id.startswith("session-") and s.harness_type == "conversation" and not tp:
-                continue
-            cleaned.append(s)
-        return cleaned
+        return self._clean_agent_sessions(raw)
 
     def _fetch_concepts_and_edges(
         self,

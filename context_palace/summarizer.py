@@ -516,12 +516,19 @@ def get_session_topic_summary(session: Any) -> Tuple[str, str]:
     return fallback_topic, f"Active {harness} ({model}) context window"
 
 
-def sync_session_topics_to_lake(lake: Any, sessions: List[Any]) -> int:
+def sync_session_topics_to_lake(
+    lake: Any,
+    sessions: List[Any],
+    preextracted_topics: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> int:
     """
     For each real local AgentSession (backed by a transcript file on disk),
     create or update a clean, human-summarized ConceptNode in the Context Lake
     representing that session's active topic and latest focus, plus edges when sessions
     evolve from earlier goals.
+
+    When `preextracted_topics` is provided (mapping `transcript_path` -> summary dict
+    computed off the UI thread), disk JSONL reads are skipped completely.
     """
     if not hasattr(lake, "create_concept"):
         return 0
@@ -534,9 +541,20 @@ def sync_session_topics_to_lake(lake: Any, sessions: List[Any]) -> int:
     synced = 0
     for idx, sess in enumerate(sessions):
         tp = getattr(sess, "transcript_path", None)
-        if not tp or not isinstance(tp, str) or not os.path.exists(tp):
+        if not tp or not isinstance(tp, str):
             continue
-        info = extract_transcript_summary(tp)
+        if preextracted_topics is not None:
+            info = preextracted_topics.get(tp)
+            if info is None:
+                aid = getattr(sess, "agent_id", None)
+                if aid:
+                    info = preextracted_topics.get(aid)
+            if not info:
+                continue
+        else:
+            if not os.path.exists(tp):
+                continue
+            info = extract_transcript_summary(tp)
         topic = info.get("topic_summary") or "Active Coding Session"
         initial = info.get("initial_topic_summary") or topic
         topic = scrub_text(info.get("topic_summary") or "General Topic")
