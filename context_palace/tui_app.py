@@ -12,6 +12,8 @@ Features:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 from time import monotonic as time_monotonic
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -2710,6 +2712,13 @@ class BlocksScreen(Screen[None]):
             self._sync_peek()
 
     def action_models(self) -> None:
+        if hasattr(self.app, "_schedule_background_sync"):
+            self.tui.status_message = "Syncing live agent windows…"
+            if self.is_mounted:
+                self._render_footer(get_theme(self.theme_name))
+            self.notify("Syncing live agent windows…", timeout=2)
+            self.app._schedule_background_sync(explicit=True)
+            return
         try:
             res = self.tui.execute_key_action("m", {})
             n_sess = len(res.get("sessions", []))
@@ -4259,6 +4268,10 @@ class ContextPalaceApp(App[None]):
         self.refresh_seconds = self.REFRESH_SECONDS if refresh_seconds is None else refresh_seconds
         self.last_data: Any = None
         self.pane_renderables: Dict[str, Any] = {}
+        self._sync_lock = threading.Lock()
+        self._sync_in_flight: bool = False
+        self._sync_closed: bool = False
+        self._sync_executor: Optional[ThreadPoolExecutor] = None
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -4289,7 +4302,117 @@ class ContextPalaceApp(App[None]):
         self.set_focus(None)
         self.refresh_panes()
         if self.refresh_seconds and self.refresh_seconds > 0:
-            self.set_interval(self.refresh_seconds, self.refresh_panes)
+            self._schedule_background_sync(explicit=False)
+            self.set_interval(self.refresh_seconds, self._on_periodic_refresh)
+
+    def on_unmount(self) -> None:
+        with self._sync_lock:
+            self._sync_closed = True
+            executor = self._sync_executor
+            self._sync_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
+    def _on_periodic_refresh(self) -> None:
+        self.refresh_panes()
+        self._schedule_background_sync(explicit=False)
+
+    def _schedule_background_sync(self, explicit: bool = False) -> bool:
+        with self._sync_lock:
+            if self._sync_closed or self._sync_in_flight:
+                return False
+            if self._sync_executor is None:
+                self._sync_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cp-sync")
+            self._sync_in_flight = True
+            executor = self._sync_executor
+
+        lake = getattr(self.tui, "lake", None)
+        existing_snapshot = (
+            list(lake.list_agent_sessions())
+            if lake is not None and hasattr(lake, "list_agent_sessions")
+            else []
+        )
+
+        def _worker() -> None:
+            discovered: Any = None
+            preextracted_topics: Dict[str, Dict[str, Any]] = {}
+            err: Optional[Exception] = None
+            try:
+                if hasattr(self.tui, "discover_live_sessions_for_sync"):
+                    discovered, preextracted_topics = self.tui.discover_live_sessions_for_sync(
+                        existing_snapshot
+                    )
+                elif hasattr(self.tui, "sync_sessions_now"):
+                    discovered = self.tui.sync_sessions_now()
+            except Exception as exc:
+                err = exc
+            with self._sync_lock:
+                closed = self._sync_closed
+            if closed or not self.is_running:
+                with self._sync_lock:
+                    self._sync_in_flight = False
+                return
+            try:
+                self.call_from_thread(
+                    self._on_background_sync_done,
+                    discovered,
+                    preextracted_topics,
+                    err,
+                    explicit,
+                )
+            except Exception:
+                with self._sync_lock:
+                    self._sync_in_flight = False
+
+        try:
+            executor.submit(_worker)
+        except Exception:
+            with self._sync_lock:
+                self._sync_in_flight = False
+            return False
+        return True
+
+    def _on_background_sync_done(
+        self,
+        discovered: Any,
+        preextracted_topics: Optional[Dict[str, Dict[str, Any]]],
+        err: Optional[Exception],
+        explicit: bool,
+    ) -> None:
+        with self._sync_lock:
+            self._sync_in_flight = False
+            closed = self._sync_closed
+        if closed or not self.is_running:
+            return
+
+        if err is not None:
+            if explicit:
+                self.tui.status_message = f"Error: {err}"
+                self.tui.last_output = [f"palace$ m … failed: {err}"]
+        else:
+            if hasattr(self.tui, "apply_synced_sessions"):
+                sessions = self.tui.apply_synced_sessions(
+                    discovered, preextracted_topics=preextracted_topics
+                )
+            else:
+                sessions = list(discovered or ())
+            if explicit:
+                self.tui.status_message = f"Synced {len(sessions)} agent model windows"
+                self.tui.last_output = [
+                    "palace$ m",
+                    f"  {len(sessions)} agent model windows refreshed",
+                ]
+
+        if err is None or explicit:
+            if isinstance(self.screen, BlocksScreen):
+                if self.screen.grabbed is None and not self.screen._mouse_dragging:
+                    self.screen.reload()
+                    self.screen.render_all()
+            else:
+                self.refresh_panes()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "nl-agent-input":
@@ -4909,14 +5032,10 @@ class ContextPalaceApp(App[None]):
         )
 
     def action_models(self) -> None:
-        self._run(
-            "m",
-            {},
-            lambda r: [
-                "palace$ m",
-                f"  {len(r.get('sessions', []))} agent model windows refreshed",
-            ],
-        )
+        self.tui.status_message = "Syncing live agent windows…"
+        self.tui.last_output = ["palace$ m", "  syncing live agent windows…"]
+        self.refresh_panes()
+        self._schedule_background_sync(explicit=True)
 
     def action_time_travel(self) -> None:
         def submit(v: Dict[str, str]) -> None:
