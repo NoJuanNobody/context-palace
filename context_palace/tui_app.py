@@ -198,6 +198,12 @@ class _StripListVisual(Visual):
     ) -> List[Strip]:
         return self._strips[:height] if height is not None else self._strips
 
+    def __rich_console__(self, console: Any, options: Any) -> Any:
+        newline = Segment.line()
+        for strip in self._strips:
+            yield from strip
+            yield newline
+
 
 class _WellsStatic(Static):
     """Static subclass for `#blocks-windows` that renders pre-built Strips without Text/Console."""
@@ -275,6 +281,9 @@ class _CachedRichVisual(RichVisual):
     ) -> List[Strip]:
         strips = self._build_strips(width, style.rich_style)
         return strips[:height] if height is not None else strips
+
+    def __rich__(self) -> Any:
+        return self._renderable
 
 
 Field = Tuple[str, str, str]  # (key, label, default)
