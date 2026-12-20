@@ -732,3 +732,124 @@ def test_block_detail_screen_skips_reload_on_nav_tab_and_theme(
         asyncio.run(_run())
     finally:
         lake.close()
+
+
+def test_palace_theme_recolor_renderables_truecolor(tmp_path: Path) -> None:
+    """Toggling `dark -> light` via `[k]` must update `pane_renderables`, `Static.content`, and resized strips."""
+    from textual.widgets import Static
+
+    lake = ContextLake(str(tmp_path / "theme_truecolor.db"))
+    lake.upsert_agent_session(
+        AgentSession(
+            agent_id="agy-theme-00",
+            harness_type="antigravity",
+            model_id="gemini-2.5-pro",
+            used_tokens=45_000,
+            max_context_tokens=1_000_000,
+            updated_at=time.time(),
+        )
+    )
+    lake.create_concept(
+        canonical_name="theme_test_concept",
+        category="architecture",
+        value="Theme parity check",
+        confidence=0.95,
+        pinned=True,
+    )
+
+    def _render_truecolor(obj: Any) -> str:
+        con = Console(width=120, record=True, file=io.StringIO(), color_system="truecolor", force_terminal=True)
+        con.print(obj)
+        return con.file.getvalue()
+
+    async def _run() -> None:
+        tui = MemoryPalaceTUI(lake, theme_mode="dark")
+        app = ContextPalaceApp(tui, refresh_seconds=0.0)
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            await _press_and_render(app, pilot, "k")
+            assert app.tui.theme_mode == "light"
+
+            win_widget = app.query_one("#windows", Static)
+            ansi_pane = _render_truecolor(app.pane_renderables["windows"])
+            ansi_content = _render_truecolor(win_widget.content)
+            for label, ansi in (("pane_renderables['windows']", ansi_pane), ("#windows.content", ansi_content)):
+                assert "232;239;230" in ansi, f"{label} missing LIGHT_BG (232;239;230) ANSI sequence"
+                assert "13;18;16" not in ansi, f"{label} leaked stale DARK_BG (13;18;16) ANSI sequence"
+
+            strips_90 = win_widget.content.render_strips(90, None, win_widget.visual_style, app.console_options)
+            assert strips_90
+            strip_ansi = _render_truecolor([seg for st in strips_90 for seg in st._segments])
+            bg_names = {
+                seg.style.bgcolor.name
+                for st in strips_90
+                for seg in st._segments
+                if seg.style is not None and seg.style.bgcolor is not None
+            }
+            assert "#e8efe6" in bg_names or "232;239;230" in strip_ansi
+            assert "#0d1210" not in bg_names and "13;18;16" not in strip_ansi
+
+    try:
+        asyncio.run(_run())
+    finally:
+        lake.close()
+
+
+def test_explicit_sync_latched_during_inflight_auto_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pressing `[m]` while auto-sync is in-flight must latch explicit completion status and audit output."""
+    lake = ContextLake(str(tmp_path / "sync_latch.db"))
+    lake.upsert_agent_session(
+        AgentSession(
+            agent_id="agy-latch-00",
+            harness_type="antigravity",
+            model_id="gemini-2.5-pro",
+            used_tokens=40_000,
+            max_context_tokens=1_000_000,
+            updated_at=time.time(),
+        )
+    )
+    tui = MemoryPalaceTUI(lake)
+    started = threading.Event()
+    proceed = threading.Event()
+
+    def _mock_discover(existing_snapshot: Any, limit: int = 24) -> Any:
+        started.set()
+        proceed.wait(timeout=2.0)
+        return [
+            AgentSession(
+                agent_id="agy-latch-00",
+                harness_type="antigravity",
+                model_id="gemini-2.5-pro",
+                used_tokens=55_000,
+                max_context_tokens=1_000_000,
+                updated_at=time.time(),
+            )
+        ], {}
+
+    monkeypatch.setattr(tui, "discover_live_sessions_for_sync", _mock_discover)
+
+    async def _run() -> None:
+        app = ContextPalaceApp(tui, refresh_seconds=5.0)
+        async with app.run_test(size=(160, 48)) as pilot:
+            assert started.wait(timeout=2.0)
+            assert app._sync_in_flight is True
+
+            await _press_and_render(app, pilot, "m")
+            assert app.tui.status_message == "Syncing live agent windows…"
+            assert app._sync_explicit_pending is True
+
+            proceed.set()
+            await pilot.pause(0.1)
+
+            assert app.tui.status_message.startswith("Synced ")
+            assert "agent model windows" in app.tui.status_message
+            assert any("palace$ m" in line for line in app.tui.last_output)
+            assert "palace$ m" in _pane_plain_text(app, "audit")
+
+    try:
+        asyncio.run(_run())
+    finally:
+        proceed.set()
+        lake.close()
