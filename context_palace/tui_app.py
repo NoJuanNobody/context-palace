@@ -4907,7 +4907,10 @@ class ContextPalaceApp(App[None]):
             self._touch_activity()
 
         self.push_screen(
-            JellyfishScreensaverScreen(color_mode=self.screensaver_color_mode),  # type: ignore[arg-type]
+            JellyfishScreensaverScreen(
+                color_mode=self.screensaver_color_mode,  # type: ignore[arg-type]
+                theme_mode=getattr(self.tui, "theme_mode", "dark"),
+            ),
             _on_dismiss,
         )
 

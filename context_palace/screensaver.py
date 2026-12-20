@@ -1,18 +1,19 @@
-"""Deep-sea animated jellyfish screensaver for the Context Palace TUI.
+"""Bioluminescent jellyfish screensaver designed for the Context Palace TUI.
 
-Provides a calming, layered parallax bioluminescent jellyfish scene rendered in
-the terminal with:
+Matches Context Palace's dual-mode Obsidian Mint (dark `#0d1210`) & Sage Mint
+(light `#e8efe6`) aesthetic, rounded chrome framing, typography, and semantic
+category palette (`◆ belief`, `✦ idea`, `▲ decision`, `■ fact`, `✕ conflict`):
 
-- Layered depth: deep-ocean gradient with subtle surface caustic rays, far
-  bioluminescent plankton & distant silhouette jellies, midground drifting
-  bubbles & secondary jellyfish, and a foreground hero jellyfish.
+- Layered depth: Obsidian/Sage Mint abyssal gradient with subtle caustic light
+  beams, distant cerulean silhouette jelly, midground lavender-violet jelly,
+  foreground emerald-mint hero jelly, and drifting semantic memory motes.
 - Organic motion: gentle bell pulse contraction coupled with vertical thrust
-  drift, plus trailing sine-wave tentacle physics with phase lag.
+  drift, plus flowing sine-wave tentacle physics clipped cleanly inside the
+  framed viewport.
 - Color fidelity & graceful degradation: truecolor (24-bit RGB) gradients with
   automatic xterm-256 and monochrome fallbacks.
-- Adaptive frame pacing: capped at 30 FPS with a dynamic frame budget that
-  backs off automatically if a frame renders slowly so the Textual event loop
-  is never blocked.
+- Adaptive frame pacing: capped at 30 FPS (18 FPS default for low idle CPU)
+  with a dynamic frame budget that backs off automatically on slow renders.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import os
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from rich.console import Console
 from rich.style import Style
@@ -35,13 +36,12 @@ from textual.widget import Widget
 
 ColorMode = Literal["auto", "truecolor", "256", "mono"]
 ResolvedColorMode = Literal["truecolor", "256", "mono"]
+ThemeMode = Literal["dark", "light"]
 RGB = Tuple[int, int, int]
 
 MAX_FPS: float = 30.0
 MIN_FPS: float = 6.0
-DEFAULT_FPS: float = 30.0
-
-_MONO_RAMP = " .·:;=+*#%@"
+DEFAULT_FPS: float = 18.0
 
 
 # ---------------------------------------------------------------------------
@@ -66,14 +66,11 @@ def detect_color_mode(requested: ColorMode = "auto") -> ResolvedColorMode:
         return "truecolor"
 
     if "256color" in term or "kitty" in term or "wezterm" in term or "ghostty" in term:
-        # Most modern macOS/Linux terminals with 256color also support truecolor
-        # when TERM_PROGRAM is set (iTerm2, Warp, Apple_Terminal, vscode, etc.).
         term_program = os.environ.get("TERM_PROGRAM", "").lower()
         if term_program in ("iterm.app", "warpterminal", "vscode", "wezterm", "ghostty", "hyper"):
             return "truecolor"
         return "256"
 
-    # Default to 256-color when TERM is present, otherwise mono.
     return "256" if term else "mono"
 
 
@@ -95,7 +92,6 @@ def blend_rgb(bg: RGB, fg: RGB, alpha: float) -> RGB:
 def rgb_to_xterm256(rgb: RGB) -> int:
     """Quantize a 24-bit RGB tuple to the nearest xterm-256 palette index."""
     r, g, b = rgb
-    # Check grayscale ramp (232..255) if channels are very close
     if max(r, g, b) - min(r, g, b) < 12:
         avg = (r + g + b) / 3.0
         if avg < 5:
@@ -106,7 +102,6 @@ def rgb_to_xterm256(rgb: RGB) -> int:
         gray_idx = max(0, min(23, gray_idx))
         return 232 + gray_idx
 
-    # 6x6x6 color cube (16..231)
     def _cube_level(v: int) -> int:
         if v < 48:
             return 0
@@ -122,10 +117,6 @@ def rgb_to_xterm256(rgb: RGB) -> int:
 
 def _rgb_to_hex(rgb: RGB) -> str:
     return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-
-
-def _luminance(rgb: RGB) -> float:
-    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
 
 
 class StyleCache:
@@ -166,7 +157,6 @@ class StyleCache:
                 self._cache[key] = style
             return style
 
-        # Truecolor: quantize to 4-step buckets so cache stays bounded & hot
         fg_q = (fg[0] & 0xFC, fg[1] & 0xFC, fg[2] & 0xFC) if fg is not None else None
         bg_q = (bg[0] & 0xFC, bg[1] & 0xFC, bg[2] & 0xFC) if bg is not None else None
         key = ("tc", fg_q, bg_q, bold, dim)
@@ -189,12 +179,7 @@ class StyleCache:
 
 @dataclass
 class AdaptiveFrameBudget:
-    """Tracks render cost and adapts frame intervals to keep the UI responsive.
-
-    Never exceeds ``target_fps`` (clamped to ``MAX_FPS = 30.0``). If frame render
-    times exceed ``budget_ratio`` of the frame interval, the delay backs off
-    smoothly down to ``min_fps`` and recovers once frames become cheap again.
-    """
+    """Tracks render cost and adapts frame intervals to keep the UI responsive."""
 
     target_fps: float = DEFAULT_FPS
     min_fps: float = MIN_FPS
@@ -232,18 +217,75 @@ class AdaptiveFrameBudget:
                 self.ema_alpha * dur + (1.0 - self.ema_alpha) * self.ema_render_sec
             )
 
-        # Desired interval so render consumes <= budget_ratio of wall time
         needed_interval = self.ema_render_sec / max(0.05, self.budget_ratio)
         if needed_interval > self._effective_interval:
-            # Back off promptly if we're over budget
             self._effective_interval = min(self.max_interval, needed_interval)
         else:
-            # Gently recover toward target_fps
             recovered = self._effective_interval * 0.90
             self._effective_interval = max(self.min_interval, recovered)
 
-        # Sleep the remaining portion of the interval (at least 1ms to yield loop)
         return max(0.001, self._effective_interval - dur)
+
+
+# ---------------------------------------------------------------------------
+# Context Palace Obsidian Mint / Sage Mint Theme Palettes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ScreensaverPalette:
+    frame_bg: RGB
+    ocean_top: RGB
+    ocean_mid: RGB
+    ocean_bottom: RGB
+    caustic: RGB
+    ink: RGB
+    ink_45: RGB
+    ink_16: RGB
+    belief: RGB
+    idea: RGB
+    decision: RGB
+    fact: RGB
+    conflict: RGB
+    bubble: RGB
+    label: str
+
+
+_DARK_PALETTE = _ScreensaverPalette(
+    frame_bg=(13, 18, 16),       # #0d1210 Obsidian Mint
+    ocean_top=(18, 28, 24),      # #121c18 deep mint surface
+    ocean_mid=(13, 18, 16),      # #0d1210 Obsidian Mint
+    ocean_bottom=(9, 13, 11),    # #090d0b deep obsidian floor
+    caustic=(45, 122, 88),       # #2d7a58 belief mint caustic
+    ink=(216, 230, 223),         # #d8e6df DARK_INK
+    ink_45=(104, 122, 114),      # #687a72 DARK_INK_45
+    ink_16=(35, 46, 41),         # #232e29 DARK_INK_16
+    belief=(95, 191, 146),       # #5fbf92
+    idea=(165, 150, 236),        # #a596ec
+    decision=(224, 170, 74),     # #e0aa4a
+    fact=(106, 168, 216),        # #6aa8d8
+    conflict=(224, 116, 112),    # #e07470
+    bubble=(166, 219, 194),
+    label="obsidian mint",
+)
+
+_LIGHT_PALETTE = _ScreensaverPalette(
+    frame_bg=(232, 239, 230),    # #e8efe6 Sage Mint
+    ocean_top=(238, 244, 236),   # #eef4ec sunlit sage
+    ocean_mid=(232, 239, 230),   # #e8efe6 Sage Mint
+    ocean_bottom=(218, 229, 216),# #dae5d8 deeper sage
+    caustic=(184, 214, 196),     # soft celadon ray
+    ink=(28, 28, 28),            # #1c1c1c LIGHT_INK
+    ink_45=(107, 117, 109),      # #6b756d LIGHT_INK_45
+    ink_16=(200, 211, 197),      # #c8d3c5 LIGHT_INK_16
+    belief=(47, 122, 87),        # #2f7a57
+    idea=(106, 90, 168),         # #6a5aa8
+    decision=(168, 116, 26),     # #a8741a
+    fact=(46, 102, 144),         # #2e6690
+    conflict=(176, 65, 62),      # #b0413e
+    bubble=(92, 138, 114),
+    label="sage mint",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +295,7 @@ class AdaptiveFrameBudget:
 
 @dataclass(frozen=True)
 class PlanktonParticle:
-    """Drifting deep-sea plankton or bubble particle."""
+    """Drifting semantic memory mote or bubble particle."""
 
     x_norm: float
     y_norm: float
@@ -263,16 +305,17 @@ class PlanktonParticle:
     wobble_amp: float
     phase: float
     is_bubble: bool
+    kind_idx: int = 0  # 0=belief, 1=idea, 2=decision, 3=fact
 
 
 @dataclass(frozen=True)
 class JellyfishEntity:
     """Parameters defining a single animated jellyfish in normalized space."""
 
-    base_x: float  # 0..1 horizontal anchor
-    base_y: float  # 0..1 vertical anchor
-    scale: float  # visual size multiplier (0.45 distant .. 1.0 hero)
-    depth: float  # parallax depth 0..1 (higher = closer / brighter)
+    base_x: float
+    base_y: float
+    scale: float
+    depth: float
     pulse_speed: float
     phase: float
     drift_x_amp: float
@@ -285,160 +328,242 @@ class JellyfishEntity:
 
 
 class JellyfishScene:
-    """Deterministic, pure-Python renderer for the deep-sea jellyfish scene."""
-
-    # Deep ocean vertical palette (top -> mid -> abyss)
-    _OCEAN_TOP: RGB = (6, 22, 46)
-    _OCEAN_MID: RGB = (4, 14, 30)
-    _OCEAN_BOTTOM: RGB = (2, 7, 16)
-    _CAUSTIC_COLOR: RGB = (38, 128, 178)
-    _BUBBLE_COLOR: RGB = (148, 226, 252)
-    _PLANKTON_COLOR: RGB = (92, 198, 226)
+    """Deterministic, pure-Python renderer for the Context Palace jellyfish scene."""
 
     def __init__(
         self,
         *,
         color_mode: ColorMode = "auto",
+        theme_mode: ThemeMode = "dark",
         seed: int = 42,
         show_hint: bool = True,
     ) -> None:
         self.requested_color_mode: ColorMode = color_mode
         self.color_mode: ResolvedColorMode = detect_color_mode(color_mode)
+        self.theme_mode: ThemeMode = "light" if theme_mode == "light" else "dark"
         self.show_hint: bool = show_hint
+        self._pal: _ScreensaverPalette = _LIGHT_PALETTE if self.theme_mode == "light" else _DARK_PALETTE
         self._styles = StyleCache(self.color_mode)
         self._rng = random.Random(seed)
-        self.particles: List[PlanktonParticle] = self._build_particles(count=56)
+        self.particles: List[PlanktonParticle] = self._build_particles(count=46)
         self.jellies: List[JellyfishEntity] = self._build_jellies()
 
     def _build_particles(self, count: int) -> List[PlanktonParticle]:
         out: List[PlanktonParticle] = []
         for idx in range(count):
-            depth = self._rng.uniform(0.15, 1.0)
-            is_bubble = (idx % 3 == 0) and depth > 0.35
+            depth = self._rng.uniform(0.18, 1.0)
+            is_bubble = (idx % 3 == 0) and depth > 0.40
             out.append(
                 PlanktonParticle(
                     x_norm=self._rng.random(),
                     y_norm=self._rng.random(),
                     depth=depth,
-                    speed=0.012 + depth * (0.048 if is_bubble else 0.022),
-                    wobble_freq=self._rng.uniform(0.6, 1.8),
-                    wobble_amp=self._rng.uniform(0.004, 0.018) * (0.5 + depth),
+                    speed=0.010 + depth * (0.036 if is_bubble else 0.018),
+                    wobble_freq=self._rng.uniform(0.5, 1.5),
+                    wobble_amp=self._rng.uniform(0.004, 0.015) * (0.5 + depth),
                     phase=self._rng.uniform(0.0, math.tau),
                     is_bubble=is_bubble,
+                    kind_idx=idx % 4,
                 )
             )
         return out
 
     def _build_jellies(self) -> List[JellyfishEntity]:
-        # Sorted back-to-front so painter's algorithm layers depth cleanly.
+        """Three well-separated jellies colored with Context Palace semantic accents."""
+        p = self._pal
+        if self.theme_mode == "light":
+            return [
+                # Far left — Fact Cerulean silhouette
+                JellyfishEntity(
+                    base_x=0.17,
+                    base_y=0.31,
+                    scale=0.40,
+                    depth=0.34,
+                    pulse_speed=0.88,
+                    phase=1.9,
+                    drift_x_amp=0.025,
+                    drift_y_amp=0.045,
+                    tentacle_count=4,
+                    rim_color=(46, 102, 144),
+                    bell_color=(98, 148, 182),
+                    core_color=(36, 82, 120),
+                    tentacle_color=(72, 122, 158),
+                ),
+                # Mid right — Idea Lavender-Violet
+                JellyfishEntity(
+                    base_x=0.81,
+                    base_y=0.40,
+                    scale=0.56,
+                    depth=0.64,
+                    pulse_speed=1.10,
+                    phase=3.8,
+                    drift_x_amp=0.032,
+                    drift_y_amp=0.060,
+                    tentacle_count=5,
+                    rim_color=(90, 74, 152),
+                    bell_color=(138, 124, 192),
+                    core_color=(78, 62, 138),
+                    tentacle_color=(112, 98, 170),
+                ),
+                # Hero center — Belief Emerald Mint
+                JellyfishEntity(
+                    base_x=0.47,
+                    base_y=0.34,
+                    scale=0.80,
+                    depth=1.0,
+                    pulse_speed=1.25,
+                    phase=0.0,
+                    drift_x_amp=0.045,
+                    drift_y_amp=0.070,
+                    tentacle_count=7,
+                    rim_color=(36, 102, 72),
+                    bell_color=(76, 154, 118),
+                    core_color=(47, 122, 87),
+                    tentacle_color=(58, 136, 98),
+                ),
+            ]
         return [
-            # Far background jellyfish (subtle indigo-cyan silhouette)
+            # Far left — Fact Cerulean silhouette
             JellyfishEntity(
-                base_x=0.20,
-                base_y=0.34,
-                scale=0.45,
-                depth=0.30,
-                pulse_speed=0.95,
-                phase=1.8,
-                drift_x_amp=0.045,
-                drift_y_amp=0.065,
-                tentacle_count=3,
-                rim_color=(56, 128, 176),
-                bell_color=(36, 86, 138),
-                core_color=(96, 118, 198),
-                tentacle_color=(42, 98, 146),
+                base_x=0.17,
+                base_y=0.31,
+                scale=0.40,
+                depth=0.34,
+                pulse_speed=0.88,
+                phase=1.9,
+                drift_x_amp=0.025,
+                drift_y_amp=0.045,
+                tentacle_count=4,
+                rim_color=(112, 174, 218),
+                bell_color=(42, 95, 136),
+                core_color=(148, 202, 238),
+                tentacle_color=(68, 126, 168),
             ),
-            # Midground secondary jellyfish (soft lavender-aqua)
+            # Mid right — Idea Lavender-Violet
             JellyfishEntity(
-                base_x=0.77,
-                base_y=0.48,
-                scale=0.68,
-                depth=0.62,
-                pulse_speed=1.18,
-                phase=3.7,
-                drift_x_amp=0.055,
-                drift_y_amp=0.085,
+                base_x=0.81,
+                base_y=0.40,
+                scale=0.56,
+                depth=0.64,
+                pulse_speed=1.10,
+                phase=3.8,
+                drift_x_amp=0.032,
+                drift_y_amp=0.060,
                 tentacle_count=5,
-                rim_color=(122, 212, 246),
-                bell_color=(84, 148, 224),
-                core_color=(194, 126, 242),
-                tentacle_color=(98, 166, 226),
+                rim_color=(196, 186, 246),
+                bell_color=(94, 79, 160),
+                core_color=(224, 170, 112),  # warm decision-amber bioluminescent core
+                tentacle_color=(138, 124, 208),
             ),
-            # Foreground hero jellyfish (bioluminescent cyan-aqua with coral-violet core)
+            # Hero center — Belief Emerald Mint (signature Context Palace glow)
             JellyfishEntity(
-                base_x=0.48,
-                base_y=0.38,
-                scale=1.0,
+                base_x=0.47,
+                base_y=0.34,
+                scale=0.80,
                 depth=1.0,
-                pulse_speed=1.35,
+                pulse_speed=1.25,
                 phase=0.0,
-                drift_x_amp=0.075,
-                drift_y_amp=0.105,
+                drift_x_amp=0.045,
+                drift_y_amp=0.070,
                 tentacle_count=7,
-                rim_color=(168, 244, 255),
-                bell_color=(72, 204, 244),
-                core_color=(236, 134, 226),
-                tentacle_color=(116, 214, 248),
+                rim_color=(168, 238, 204),
+                bell_color=(45, 122, 88),
+                core_color=(132, 224, 182),
+                tentacle_color=(82, 178, 134),
             ),
         ]
 
-    def _ocean_bg(self, x: int, y: int, width: int, height: int, t: float) -> RGB:
-        """Compute deep-ocean background color with gentle swaying caustic rays."""
-        ny = y / max(1, height - 1)
+    def _row_bg_color(self, ny: float) -> RGB:
+        p = self._pal
         if ny < 0.45:
-            base = lerp_rgb(self._OCEAN_TOP, self._OCEAN_MID, ny / 0.45)
-        else:
-            base = lerp_rgb(self._OCEAN_MID, self._OCEAN_BOTTOM, (ny - 0.45) / 0.55)
+            return lerp_rgb(p.ocean_top, p.ocean_mid, ny / 0.45)
+        return lerp_rgb(p.ocean_mid, p.ocean_bottom, (ny - 0.45) / 0.55)
 
-        if ny < 0.72:
-            nx = x / max(1, width - 1)
-            # Soft angled sunbeams swaying slowly near the upper water column
-            ray_coord = nx * 6.5 - ny * 1.4
-            ray = (
-                math.sin(ray_coord + t * 0.22) * 0.5
-                + math.sin(ray_coord * 1.7 - t * 0.15 + 1.1) * 0.5
-            )
-            if ray > 0.25:
-                intensity = ((ray - 0.25) / 0.75) * (1.0 - ny / 0.72) * 0.16
-                base = blend_rgb(base, self._CAUSTIC_COLOR, intensity)
-        return base
+    def _fill_ocean_bg(
+        self,
+        bgs: List[List[RGB]],
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        t: float,
+    ) -> None:
+        """Fill interior viewport with Obsidian/Sage Mint gradient + subtle swaying caustics."""
+        vw = max(1, x1 - x0)
+        vh = max(1, y1 - y0)
+        caustic = self._pal.caustic
+        c_strength = 0.08 if self.theme_mode == "light" else 0.11
+
+        for y in range(y0, y1):
+            ny = (y - y0) / max(1, vh - 1)
+            row_base = self._row_bg_color(ny)
+            row_bgs = bgs[y]
+            if ny < 0.68:
+                fade = (1.0 - ny / 0.68) * c_strength
+                phase_y = -ny * 1.35
+                for x in range(x0, x1):
+                    nx = (x - x0) / max(1, vw - 1)
+                    rc = nx * 5.8 + phase_y
+                    ray = math.sin(rc + t * 0.18) * 0.5 + math.sin(rc * 1.6 - t * 0.12 + 0.9) * 0.5
+                    if ray > 0.30:
+                        row_bgs[x] = blend_rgb(row_base, caustic, ((ray - 0.30) / 0.70) * fade)
+                    else:
+                        row_bgs[x] = row_base
+            else:
+                for x in range(x0, x1):
+                    row_bgs[x] = row_base
 
     def render_frame(self, width: int, height: int, t: float) -> Text:
-        """Render a single frame at ``width`` x ``height`` for timestamp ``t``."""
+        """Render a single Context Palace-framed jellyfish frame at ``width`` x ``height``."""
         w = max(1, int(width))
         h = max(1, int(height))
+        p = self._pal
 
-        # Per-cell buffers: char, fg RGB (or None), bg RGB, bold, dim
         chars: List[List[str]] = [[" "] * w for _ in range(h)]
         fgs: List[List[Optional[RGB]]] = [[None] * w for _ in range(h)]
-        bgs: List[List[RGB]] = [
-            [self._ocean_bg(x, y, w, h, t) for x in range(w)] for y in range(h)
-        ]
+        bgs: List[List[RGB]] = [[p.frame_bg] * w for _ in range(h)]
         bolds: List[List[bool]] = [[False] * w for _ in range(h)]
         dims: List[List[bool]] = [[False] * w for _ in range(h)]
 
-        # 1. Far particles (depth < 0.5)
-        self._draw_particles(chars, fgs, bgs, bolds, dims, w, h, t, min_depth=0.0, max_depth=0.5)
+        # Determine whether terminal is large enough for Context Palace rounded chrome
+        framed = w >= 30 and h >= 9
+        if framed:
+            # Outer rounded frame at x=1..w-2, y=0..h-1; header at y=1, rule at y=2,
+            # viewport at y=3..h-4, bottom rule at y=h-3, footer at y=h-2.
+            vx0, vx1 = 2, w - 2
+            vy0, vy1 = 3, h - 3
+        else:
+            vx0, vx1 = 0, w
+            vy0, vy1 = 0, h
 
-        # 2. Background & midground jellies + interleaved particles
+        # 1. Background gradient + subtle caustic rays inside viewport
+        self._fill_ocean_bg(bgs, vx0, vy0, vx1, vy1, t)
+
+        # 2. Far drifting memory motes
+        self._draw_particles(chars, fgs, bgs, bolds, dims, vx0, vy0, vx1, vy1, t, min_depth=0.0, max_depth=0.50)
+
+        # 3. Layered parallax jellyfish (back-to-front)
         for jelly in self.jellies:
             if jelly.depth >= 0.9:
-                # Draw mid-near particles behind the hero jellyfish
                 self._draw_particles(
-                    chars, fgs, bgs, bolds, dims, w, h, t, min_depth=0.5, max_depth=0.82
+                    chars, fgs, bgs, bolds, dims, vx0, vy0, vx1, vy1, t, min_depth=0.50, max_depth=0.82
                 )
-            self._draw_jellyfish(chars, fgs, bgs, bolds, dims, w, h, t, jelly)
+            self._draw_jellyfish(chars, fgs, bgs, bolds, dims, vx0, vy0, vx1, vy1, t, jelly)
 
-        # 3. Foreground bubbles & sparkling plankton
-        self._draw_particles(chars, fgs, bgs, bolds, dims, w, h, t, min_depth=0.82, max_depth=1.1)
+        # 4. Foreground luminous motes & bubbles
+        self._draw_particles(chars, fgs, bgs, bolds, dims, vx0, vy0, vx1, vy1, t, min_depth=0.82, max_depth=1.10)
 
-        # 4. Calming subtle exit whisper at the bottom
-        if self.show_hint and h >= 5 and w >= 24:
-            self._draw_hint(chars, fgs, bgs, bolds, dims, w, h, t)
+        # 5. Context Palace rounded frame, header, and footer (drawn last so nothing overlaps)
+        if framed:
+            self._draw_chrome(chars, fgs, bgs, bolds, dims, w, h, t)
+        elif self.show_hint and h >= 5 and w >= 18:
+            self._draw_compact_hint(chars, fgs, bgs, bolds, dims, w, h, t)
 
-        # Assemble Rich Text using run-length encoding per line for low overhead
+        # Assemble Rich Text with per-row run-length encoding
         text = Text(no_wrap=True)
         is_mono = self.color_mode == "mono"
+        get_style = self._styles.get
+        append = text.append
         for y in range(h):
             row_chars = chars[y]
             row_fgs = fgs[y]
@@ -447,27 +572,158 @@ class JellyfishScene:
             row_dims = dims[y]
 
             run_start = 0
-            cur_style = self._styles.get(
+            cur_style = get_style(
                 row_fgs[0],
                 None if is_mono else row_bgs[0],
                 bold=row_bolds[0],
                 dim=row_dims[0],
             )
             for x in range(1, w):
-                st = self._styles.get(
+                st = get_style(
                     row_fgs[x],
                     None if is_mono else row_bgs[x],
                     bold=row_bolds[x],
                     dim=row_dims[x],
                 )
-                if st != cur_style:
-                    text.append("".join(row_chars[run_start:x]), style=cur_style)
+                if st is not cur_style and st != cur_style:
+                    append("".join(row_chars[run_start:x]), style=cur_style)
                     run_start = x
                     cur_style = st
-            text.append("".join(row_chars[run_start:w]), style=cur_style)
+            append("".join(row_chars[run_start:w]), style=cur_style)
             if y < h - 1:
-                text.append("\n")
+                append("\n")
         return text
+
+    def _put_str(
+        self,
+        chars: List[List[str]],
+        fgs: List[List[Optional[RGB]]],
+        bgs: List[List[RGB]],
+        bolds: List[List[bool]],
+        dims: List[List[bool]],
+        x: int,
+        y: int,
+        s: str,
+        fg: RGB,
+        *,
+        bg: Optional[RGB] = None,
+        bold: bool = False,
+        dim: bool = False,
+        max_x: Optional[int] = None,
+    ) -> int:
+        if not 0 <= y < len(chars):
+            return x
+        limit = len(chars[y]) if max_x is None else min(max_x, len(chars[y]))
+        for i, ch in enumerate(s):
+            xx = x + i
+            if 0 <= xx < limit:
+                chars[y][xx] = ch
+                fgs[y][xx] = fg
+                if bg is not None:
+                    bgs[y][xx] = bg
+                bolds[y][xx] = bold
+                dims[y][xx] = dim
+        return x + len(s)
+
+    def _draw_chrome(
+        self,
+        chars: List[List[str]],
+        fgs: List[List[Optional[RGB]]],
+        bgs: List[List[RGB]],
+        bolds: List[List[bool]],
+        dims: List[List[bool]],
+        w: int,
+        h: int,
+        t: float,
+    ) -> None:
+        """Draw Context Palace rounded frame, header bar, divider rules, and footer."""
+        p = self._pal
+        is_mono = self.color_mode == "mono"
+        left_x, right_x = 1, w - 2
+        inner_w = right_x - left_x - 1
+        border_fg = p.ink_45
+
+        # Rounded box corners & borders (matching Context Palace #window border: round)
+        tl, tr, bl, br = ("+", "+", "+", "+") if is_mono else ("╭", "╮", "╰", "╯")
+        hz, vt = ("-", "|") if is_mono else ("─", "│")
+
+        self._put_str(chars, fgs, bgs, bolds, dims, left_x, 0, tl + hz * inner_w + tr, border_fg, bg=p.frame_bg)
+        self._put_str(chars, fgs, bgs, bolds, dims, left_x, h - 1, bl + hz * inner_w + br, border_fg, bg=p.frame_bg)
+        for y in range(1, h - 1):
+            self._put_str(chars, fgs, bgs, bolds, dims, left_x, y, vt, border_fg, bg=p.frame_bg)
+            self._put_str(chars, fgs, bgs, bolds, dims, right_x, y, vt, border_fg, bg=p.frame_bg)
+
+        # Header row (y = 1)
+        clock = time.strftime("%H:%M")
+        cx = left_x + 2
+        cx = self._put_str(chars, fgs, bgs, bolds, dims, cx, 1, f"{clock} ", p.ink_45, bg=p.frame_bg, max_x=right_x - 1)
+        cx = self._put_str(chars, fgs, bgs, bolds, dims, cx, 1, "Context Palace", p.ink, bg=p.frame_bg, bold=True, max_x=right_x - 1)
+        cx = self._put_str(chars, fgs, bgs, bolds, dims, cx, 1, " / Screensaver", p.ink_45, bg=p.frame_bg, max_x=right_x - 1)
+
+        # Right side of header: semantic glyph legend + IDLE badge
+        if not is_mono:
+            legend_items = [
+                ("◆ ", p.belief, "belief  "),
+                ("✦ ", p.idea, "idea  "),
+                ("▲ ", p.decision, "decision  "),
+                ("■ ", p.fact, "fact  "),
+            ]
+        else:
+            legend_items = [("* ", p.ink, "belief  ")]
+        idle_tag = " IDLE "
+        legend_len = sum(len(g) + len(lbl) for g, _, lbl in legend_items) + len(idle_tag) + 2
+        if cx + legend_len + 2 < right_x - 1:
+            rx = right_x - 1 - legend_len
+            for glyph, col, lbl in legend_items:
+                rx = self._put_str(chars, fgs, bgs, bolds, dims, rx, 1, glyph, col, bg=p.frame_bg, bold=True)
+                rx = self._put_str(chars, fgs, bgs, bolds, dims, rx, 1, lbl, p.ink_45, bg=p.frame_bg)
+            rx = self._put_str(chars, fgs, bgs, bolds, dims, rx, 1, "· ", p.ink_45, bg=p.frame_bg)
+            self._put_str(chars, fgs, bgs, bolds, dims, rx, 1, idle_tag, p.frame_bg, bg=p.ink, bold=True)
+        elif cx + len(idle_tag) + 2 < right_x - 1:
+            rx = right_x - 1 - len(idle_tag)
+            self._put_str(chars, fgs, bgs, bolds, dims, rx, 1, idle_tag, p.frame_bg, bg=p.ink, bold=True)
+
+        # Subtle top & bottom divider hairlines (y = 2 and y = h - 3)
+        self._put_str(chars, fgs, bgs, bolds, dims, left_x + 1, 2, hz * inner_w, p.ink_16, bg=p.frame_bg)
+        self._put_str(chars, fgs, bgs, bolds, dims, left_x + 1, h - 3, hz * inner_w, p.ink_16, bg=p.frame_bg)
+
+        # Footer row (y = h - 2)
+        fy = h - 2
+        for x in range(left_x + 1, right_x):
+            chars[fy][x] = " "
+            bgs[fy][x] = p.frame_bg
+        left_foot = f"context-palace · {p.label}"
+        self._put_str(chars, fgs, bgs, bolds, dims, left_x + 2, fy, left_foot, p.ink_45, bg=p.frame_bg, max_x=right_x - 1)
+
+        if self.show_hint:
+            hint = "press any key to return"
+            breath = 0.55 + 0.35 * (0.5 + 0.5 * math.sin(t * 1.1))
+            hint_fg = blend_rgb(p.frame_bg, p.ink, breath)
+            hx = right_x - 1 - len(hint)
+            if hx > left_x + 2 + len(left_foot) + 2:
+                self._put_str(chars, fgs, bgs, bolds, dims, hx, fy, hint, hint_fg, bg=p.frame_bg)
+            elif right_x - left_x > len(hint) + 4:
+                self._put_str(chars, fgs, bgs, bolds, dims, left_x + 2, fy, hint, hint_fg, bg=p.frame_bg, max_x=right_x - 1)
+
+    def _draw_compact_hint(
+        self,
+        chars: List[List[str]],
+        fgs: List[List[Optional[RGB]]],
+        bgs: List[List[RGB]],
+        bolds: List[List[bool]],
+        dims: List[List[bool]],
+        w: int,
+        h: int,
+        t: float,
+    ) -> None:
+        hint = " press any key "
+        if len(hint) > w:
+            return
+        start_x = (w - len(hint)) // 2
+        y = h - 1
+        breath = 0.5 + 0.35 * (0.5 + 0.5 * math.sin(t * 1.0))
+        fg = blend_rgb(self._pal.frame_bg, self._pal.ink, breath)
+        self._put_str(chars, fgs, bgs, bolds, dims, start_x, y, hint, fg, dim=True)
 
     def _draw_particles(
         self,
@@ -476,46 +732,55 @@ class JellyfishScene:
         bgs: List[List[RGB]],
         bolds: List[List[bool]],
         dims: List[List[bool]],
-        w: int,
-        h: int,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
         t: float,
         *,
         min_depth: float,
         max_depth: float,
     ) -> None:
+        vw = x1 - x0
+        vh = y1 - y0
+        if vw <= 0 or vh <= 0:
+            return
         is_mono = self.color_mode == "mono"
-        for p in self.particles:
-            if not (min_depth <= p.depth < max_depth):
+        p_pal = self._pal
+        mote_colors = (p_pal.belief, p_pal.idea, p_pal.decision, p_pal.fact)
+        mote_glyphs = ("◆", "✦", "▲", "■")
+
+        for pt in self.particles:
+            if not (min_depth <= pt.depth < max_depth):
                 continue
-            # Rising drift wraps seamlessly from bottom to top
-            y_frac = (p.y_norm - t * p.speed) % 1.0
-            x_frac = (
-                p.x_norm + math.sin(t * p.wobble_freq + p.phase) * p.wobble_amp
-            ) % 1.0
-            px = int(x_frac * w)
-            py = int(y_frac * h)
-            if not (0 <= px < w and 0 <= py < h):
+            y_frac = (pt.y_norm - t * pt.speed) % 1.0
+            x_frac = (pt.x_norm + math.sin(t * pt.wobble_freq + pt.phase) * pt.wobble_amp) % 1.0
+            px = x0 + int(x_frac * vw)
+            py = y0 + int(y_frac * vh)
+            if not (x0 <= px < x1 and y0 <= py < y1):
                 continue
 
-            twinkle = 0.55 + 0.45 * math.sin(t * 1.9 + p.phase)
-            if p.is_bubble:
-                ch = "○" if (p.depth > 0.78 and not is_mono) else ("∘" if p.depth > 0.55 else "°")
-                if is_mono:
-                    ch = "o" if p.depth > 0.75 else "°"
-                color = blend_rgb(bgs[py][px], self._BUBBLE_COLOR, 0.35 + 0.50 * p.depth * twinkle)
-                chars[py][px] = ch
-                fgs[py][px] = color
-                bolds[py][px] = p.depth > 0.85 and twinkle > 0.85
-                dims[py][px] = p.depth < 0.45
-            else:
-                ch = "✦" if (p.depth > 0.85 and twinkle > 0.92 and not is_mono) else ("·" if p.depth < 0.6 else "•")
-                if is_mono:
-                    ch = "*" if (p.depth > 0.85 and twinkle > 0.9) else "."
-                color = blend_rgb(bgs[py][px], self._PLANKTON_COLOR, 0.25 + 0.55 * p.depth * twinkle)
+            twinkle = 0.50 + 0.50 * math.sin(t * 1.6 + pt.phase)
+            if pt.is_bubble:
+                ch = "∘" if (pt.depth > 0.72 and not is_mono) else ("°" if not is_mono else "o")
+                color = blend_rgb(bgs[py][px], p_pal.bubble, 0.30 + 0.45 * pt.depth * twinkle)
                 chars[py][px] = ch
                 fgs[py][px] = color
                 bolds[py][px] = False
-                dims[py][px] = p.depth < 0.55 or twinkle < 0.5
+                dims[py][px] = pt.depth < 0.50
+            else:
+                if pt.depth > 0.86 and twinkle > 0.88 and not is_mono:
+                    ch = mote_glyphs[pt.kind_idx]
+                elif pt.depth > 0.60 and not is_mono:
+                    ch = "•"
+                else:
+                    ch = "·" if not is_mono else "."
+                accent = mote_colors[pt.kind_idx]
+                color = blend_rgb(bgs[py][px], accent, 0.25 + 0.52 * pt.depth * twinkle)
+                chars[py][px] = ch
+                fgs[py][px] = color
+                bolds[py][px] = pt.depth > 0.86 and twinkle > 0.90
+                dims[py][px] = pt.depth < 0.55 or twinkle < 0.45
 
     def _draw_jellyfish(
         self,
@@ -524,126 +789,137 @@ class JellyfishScene:
         bgs: List[List[RGB]],
         bolds: List[List[bool]],
         dims: List[List[bool]],
-        w: int,
-        h: int,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
         t: float,
         jelly: JellyfishEntity,
     ) -> None:
+        vw = x1 - x0
+        vh = y1 - y0
+        if vw < 6 or vh < 4:
+            return
         is_mono = self.color_mode == "mono"
 
-        # Gentle contraction pulse: 0 = relaxed wide dome, 1 = contracted thrust
         pulse_wave = math.sin(t * jelly.pulse_speed + jelly.phase)
         contraction = 0.5 + 0.5 * pulse_wave
 
-        # Coupled vertical propulsion drift (rises smoothly after contraction)
-        thrust_offset = -math.cos(t * jelly.pulse_speed + jelly.phase) * 0.032 * jelly.scale
-        drift_y = math.sin(t * 0.24 * jelly.depth + jelly.phase) * jelly.drift_y_amp
-        drift_x = math.sin(t * 0.19 * jelly.depth + jelly.phase * 1.3) * jelly.drift_x_amp
+        thrust_offset = -math.cos(t * jelly.pulse_speed + jelly.phase) * 0.028 * jelly.scale
+        drift_y = math.sin(t * 0.22 * jelly.depth + jelly.phase) * jelly.drift_y_amp
+        drift_x = math.sin(t * 0.17 * jelly.depth + jelly.phase * 1.3) * jelly.drift_x_amp
 
-        cx = (jelly.base_x + drift_x) * w
-        cy = (jelly.base_y + drift_y + thrust_offset) * h
+        cx = x0 + (jelly.base_x + drift_x) * vw
+        cy = y0 + (jelly.base_y + drift_y + thrust_offset) * vh
 
-        # Scale bell radii proportionally to terminal size (aspect ~2:1 chars)
-        base_r = max(2.2, min(w * 0.14, h * 0.34) * jelly.scale)
-        rx = base_r * (1.75 - 0.26 * contraction)
-        ry = base_r * (0.72 + 0.14 * contraction)
+        base_r = max(2.0, min(vw * 0.125, vh * 0.30) * jelly.scale)
+        rx = base_r * (1.72 - 0.22 * contraction)
+        ry = base_r * (0.74 + 0.12 * contraction)
 
-        # ---- 1. Trailing glowing tentacles (drawn first so bell rim overlaps cleanly)
-        tentacle_len = max(3, int(ry * (2.6 + 0.55 * jelly.scale)))
+        # ---- 1. Flowing, delicate tentacles (strictly clipped to [x0..x1, y0..y1])
+        tentacle_len = max(3, int(ry * (2.4 + 0.45 * jelly.scale)))
         n_tentacles = max(2, jelly.tentacle_count)
-        bell_bottom_y = cy + ry * 0.22
+        bell_bottom_y = cy + ry * 0.18
 
         for idx in range(n_tentacles):
-            frac = (idx / max(1, n_tentacles - 1)) * 2.0 - 1.0  # -1 .. +1
-            is_oral_arm = abs(frac) < 0.38
-            anchor_x = cx + frac * rx * 0.72
-            strand_len = int(tentacle_len * (1.18 if is_oral_arm else (0.95 - 0.18 * abs(frac))))
-            strand_phase = jelly.phase + idx * 0.85
+            frac = (idx / max(1, n_tentacles - 1)) * 2.0 - 1.0
+            is_oral_arm = abs(frac) < 0.35
+            anchor_x = cx + frac * rx * 0.68
+            strand_len = int(tentacle_len * (1.14 if is_oral_arm else (0.92 - 0.20 * abs(frac))))
+            strand_phase = jelly.phase + idx * 0.92
 
+            prev_tx: Optional[int] = None
             for step in range(1, max(2, strand_len + 1)):
                 s_norm = step / max(1, strand_len)
-                # Trailing sine wave: amplitude grows smoothly down the tentacle
-                wave_amp = (0.45 + 2.35 * (s_norm ** 1.25)) * jelly.scale
+                wave_amp = (0.35 + 2.0 * (s_norm ** 1.25)) * jelly.scale
                 wave_x = (
-                    math.sin(s_norm * 4.4 - t * (jelly.pulse_speed * 1.35) + strand_phase)
+                    math.sin(s_norm * 4.2 - t * (jelly.pulse_speed * 1.25) + strand_phase)
                     * wave_amp
-                    + math.sin(s_norm * 2.1 - t * 0.8 + idx) * (0.35 * wave_amp)
+                    + math.sin(s_norm * 1.9 - t * 0.7 + idx) * (0.30 * wave_amp)
                 )
                 tx = int(round(anchor_x + wave_x))
                 ty = int(round(bell_bottom_y + step))
-                if not (0 <= tx < w and 0 <= ty < h):
+                if not (x0 <= tx < x1 and y0 <= ty < y1):
+                    prev_tx = tx
                     continue
 
-                # Smooth bioluminescent fade along tentacle + traveling glow pulse
-                travel_glow = 0.5 + 0.5 * math.sin(s_norm * 5.0 - t * 2.4 + strand_phase)
-                alpha = max(0.08, (1.0 - s_norm * 0.86) * (0.42 + 0.58 * jelly.depth))
-                strand_rgb = lerp_rgb(jelly.tentacle_color, jelly.core_color, 0.28 * travel_glow if is_oral_arm else 0.12)
+                travel_glow = 0.5 + 0.5 * math.sin(s_norm * 4.8 - t * 2.2 + strand_phase)
+                alpha = max(0.10, (1.0 - s_norm * 0.84) * (0.45 + 0.55 * jelly.depth))
+                strand_rgb = lerp_rgb(
+                    jelly.tentacle_color,
+                    jelly.core_color,
+                    0.35 * travel_glow if is_oral_arm else 0.15 * travel_glow,
+                )
                 fg_rgb = blend_rgb(bgs[ty][tx], strand_rgb, alpha)
 
-                # Pick flowing glyph based on local wave slope
-                slope = math.cos(s_norm * 4.4 - t * (jelly.pulse_speed * 1.35) + strand_phase)
+                dx_step = 0 if prev_tx is None else (tx - prev_tx)
+                prev_tx = tx
+
                 if is_oral_arm:
-                    ch = "§" if (not is_mono and s_norm < 0.55) else ("~" if abs(slope) > 0.45 else "│")
-                    if is_mono:
-                        ch = "S" if s_norm < 0.45 else ("~" if abs(slope) > 0.45 else "|")
-                else:
-                    if s_norm > 0.75:
+                    if s_norm > 0.80:
                         ch = "·" if not is_mono else "."
-                    elif slope > 0.45:
-                        ch = "\\"
-                    elif slope < -0.45:
-                        ch = "/"
+                    elif dx_step > 0:
+                        ch = "╲" if not is_mono else "\\"
+                    elif dx_step < 0:
+                        ch = "╱" if not is_mono else "/"
                     else:
-                        ch = "┆" if not is_mono else ":"
+                        ch = "│" if (s_norm < 0.55 and not is_mono) else ("┆" if not is_mono else "|")
+                else:
+                    if s_norm > 0.74:
+                        ch = "·" if not is_mono else "."
+                    elif dx_step > 0:
+                        ch = "╲" if not is_mono else "\\"
+                    elif dx_step < 0:
+                        ch = "╱" if not is_mono else "/"
+                    else:
+                        ch = "┊" if not is_mono else ":"
 
                 chars[ty][tx] = ch
                 fgs[ty][tx] = fg_rgb
-                bolds[ty][tx] = is_oral_arm and s_norm < 0.35 and jelly.depth > 0.8
-                dims[ty][tx] = s_norm > 0.65 or jelly.depth < 0.45
+                bolds[ty][tx] = is_oral_arm and s_norm < 0.30 and jelly.depth > 0.8 and travel_glow > 0.7
+                dims[ty][tx] = s_norm > 0.62 or jelly.depth < 0.45
 
-        # ---- 2. Translucent glowing bell (upper dome + frilled margin)
-        y_min = max(0, int(math.floor(cy - ry - 1)))
-        y_max = min(h - 1, int(math.ceil(cy + ry * 0.35)))
-        x_min = max(0, int(math.floor(cx - rx - 1)))
-        x_max = min(w - 1, int(math.ceil(cx + rx + 1)))
+        # ---- 2. Smooth, translucent bioluminescent bell
+        y_min = max(y0, int(math.floor(cy - ry - 1)))
+        y_max = min(y1 - 1, int(math.ceil(cy + ry * 0.22)))
+        x_min = max(x0, int(math.floor(cx - rx - 1)))
+        x_max = min(x1 - 1, int(math.ceil(cx + rx + 1)))
+
+        skirt_y = min(y_max, int(round(cy + ry * 0.16)))
 
         for y in range(y_min, y_max + 1):
             dy = (y - cy) / max(0.5, ry)
-            if dy < -1.02 or dy > 0.32:
+            if dy < -1.02 or dy > 0.22:
                 continue
             for x in range(x_min, x_max + 1):
                 dx = (x - cx) / max(0.5, rx)
-                # Slightly flattened organic dome curve
-                r2 = dx * dx + (dy * dy * (0.95 if dy < 0 else 2.2))
-                # Subtle scalloped lower bell margin
-                margin_wave = 0.06 * math.sin(dx * 10.0 + t * 2.1 + jelly.phase) if dy > -0.1 else 0.0
+                r2 = dx * dx + (dy * dy * (0.95 if dy < 0 else 2.8))
+                margin_wave = 0.05 * math.sin(dx * 9.0 + t * 1.9 + jelly.phase) if dy > -0.05 else 0.0
                 if r2 > 1.0 + margin_wave:
                     continue
 
                 dist = math.sqrt(max(0.0, r2))
-                # Inner bioluminescent core peaks slightly below dome center
-                core_dist = math.hypot(dx * 1.4, (dy + 0.22) * 1.6)
+                core_dist = math.hypot(dx * 1.45, (dy + 0.25) * 1.65)
                 core_glow = max(0.0, 1.0 - core_dist) * (0.55 + 0.45 * contraction)
-                rim_glow = max(0.0, (dist - 0.68) / 0.32)
+                rim_glow = max(0.0, (dist - 0.72) / 0.28)
 
-                # Blend core -> bell body -> luminous outer rim
-                body = lerp_rgb(jelly.bell_color, jelly.core_color, core_glow * 0.85)
-                body = lerp_rgb(body, jelly.rim_color, rim_glow * 0.85)
+                body = lerp_rgb(jelly.bell_color, jelly.core_color, core_glow * 0.80)
+                body = lerp_rgb(body, jelly.rim_color, rim_glow * 0.78)
 
-                # Subtle translucency over deep-ocean background
-                opacity = (0.38 + 0.56 * jelly.depth) * (0.62 + 0.38 * max(core_glow, rim_glow))
-                fg_rgb = blend_rgb(bgs[y][x], body, min(1.0, opacity))
-                bg_tint = blend_rgb(bgs[y][x], body, min(0.55, opacity * 0.35))
+                opacity = (0.34 + 0.54 * jelly.depth) * (0.55 + 0.45 * max(core_glow, rim_glow))
+                fg_rgb = blend_rgb(bgs[y][x], body, min(0.95, opacity))
+                bg_factor = 0.20 if self.theme_mode == "light" else 0.30
+                bg_tint = blend_rgb(bgs[y][x], body, min(0.42, opacity * bg_factor))
 
-                # Choose soft shading glyph by dome density & position
-                if dy > 0.08:
-                    # Frilled translucent bell skirt
-                    ch = "≈" if not is_mono else "~"
-                elif rim_glow > 0.55:
-                    ch = "▓" if (jelly.depth > 0.7 and not is_mono) else ("▒" if not is_mono else "#")
-                elif core_glow > 0.42:
-                    ch = "█" if (jelly.depth > 0.8 and not is_mono) else ("▓" if not is_mono else "@")
-                elif dist < 0.72:
+                if y >= skirt_y and dy > 0.02:
+                    # Single-row delicate scalloped skirt edge
+                    if is_mono:
+                        ch = "~" if (x + y) % 2 == 0 else "."
+                    else:
+                        ch = "◡" if abs(dx) < 0.82 else "·"
+                elif core_glow > 0.55:
+                    ch = "▓" if (jelly.depth > 0.75 and not is_mono) else ("▒" if not is_mono else "@")
+                elif core_glow > 0.25 or rim_glow > 0.65:
                     ch = "▒" if not is_mono else "+"
                 else:
                     ch = "░" if not is_mono else ":"
@@ -651,34 +927,8 @@ class JellyfishScene:
                 chars[y][x] = ch
                 fgs[y][x] = fg_rgb
                 bgs[y][x] = bg_tint
-                bolds[y][x] = (core_glow > 0.5 or rim_glow > 0.7) and jelly.depth > 0.75
-                dims[y][x] = jelly.depth < 0.42 and rim_glow < 0.4
-
-    def _draw_hint(
-        self,
-        chars: List[List[str]],
-        fgs: List[List[Optional[RGB]]],
-        bgs: List[List[RGB]],
-        bolds: List[List[bool]],
-        dims: List[List[bool]],
-        w: int,
-        h: int,
-        t: float,
-    ) -> None:
-        hint = " context palace · press any key to return "
-        if len(hint) > w - 2:
-            hint = " press any key "
-        if len(hint) > w:
-            return
-        start_x = (w - len(hint)) // 2
-        y = h - 2
-        breath = 0.35 + 0.25 * (0.5 + 0.5 * math.sin(t * 0.9))
-        for i, ch in enumerate(hint):
-            x = start_x + i
-            chars[y][x] = ch
-            fgs[y][x] = blend_rgb(bgs[y][x], (156, 218, 236), breath)
-            bolds[y][x] = False
-            dims[y][x] = True
+                bolds[y][x] = (core_glow > 0.60 or rim_glow > 0.78) and jelly.depth > 0.75
+                dims[y][x] = jelly.depth < 0.42 and rim_glow < 0.40
 
 
 # ---------------------------------------------------------------------------
@@ -687,13 +937,16 @@ class JellyfishScene:
 
 
 class JellyfishScreensaverWidget(Widget):
-    """Textual widget rendering the animated jellyfish deep-sea screensaver."""
+    """Textual widget rendering the Context Palace animated jellyfish screensaver."""
 
     DEFAULT_CSS = """
     JellyfishScreensaverWidget {
         width: 1fr;
         height: 1fr;
-        background: #030a16;
+        background: #0d1210;
+    }
+    JellyfishScreensaverWidget.theme-light {
+        background: #e8efe6;
     }
     """
 
@@ -703,6 +956,7 @@ class JellyfishScreensaverWidget(Widget):
         self,
         *,
         color_mode: ColorMode = "auto",
+        theme_mode: ThemeMode = "dark",
         fps: float = DEFAULT_FPS,
         show_hint: bool = True,
         seed: int = 42,
@@ -711,7 +965,13 @@ class JellyfishScreensaverWidget(Widget):
         classes: Optional[str] = None,
     ) -> None:
         super().__init__(name=name, id=id, classes=classes)
-        self.scene = JellyfishScene(color_mode=color_mode, seed=seed, show_hint=show_hint)
+        self.theme_mode: ThemeMode = "light" if theme_mode == "light" else "dark"
+        self.scene = JellyfishScene(
+            color_mode=color_mode,
+            theme_mode=self.theme_mode,
+            seed=seed,
+            show_hint=show_hint,
+        )
         self.budget = AdaptiveFrameBudget(target_fps=fps)
         self._start_time: float = time.monotonic()
         self._elapsed: float = 0.0
@@ -726,6 +986,7 @@ class JellyfishScreensaverWidget(Widget):
         return self._frame_count
 
     def on_mount(self) -> None:
+        self.set_class(self.theme_mode == "light", "theme-light")
         self._start_time = time.monotonic()
         self._running = True
         self._schedule_next_tick(self.budget.min_interval)
@@ -778,9 +1039,12 @@ class JellyfishScreensaverScreen(Screen[None]):
 
     DEFAULT_CSS = """
     JellyfishScreensaverScreen {
-        background: #030a16;
+        background: #0d1210;
         padding: 0;
         margin: 0;
+    }
+    JellyfishScreensaverScreen.theme-light {
+        background: #e8efe6;
     }
     """
 
@@ -788,19 +1052,25 @@ class JellyfishScreensaverScreen(Screen[None]):
         self,
         *,
         color_mode: ColorMode = "auto",
+        theme_mode: ThemeMode = "dark",
         fps: float = DEFAULT_FPS,
         show_hint: bool = True,
         seed: int = 42,
     ) -> None:
         super().__init__()
         self._color_mode: ColorMode = color_mode
+        self._theme_mode: ThemeMode = "light" if theme_mode == "light" else "dark"
         self._fps: float = fps
         self._show_hint: bool = show_hint
         self._seed: int = seed
 
+    def on_mount(self) -> None:
+        self.set_class(self._theme_mode == "light", "theme-light")
+
     def compose(self) -> ComposeResult:
         yield JellyfishScreensaverWidget(
             color_mode=self._color_mode,
+            theme_mode=self._theme_mode,
             fps=self._fps,
             show_hint=self._show_hint,
             seed=self._seed,
@@ -820,11 +1090,16 @@ class JellyfishScreensaverScreen(Screen[None]):
 class JellyfishScreensaverApp(App[None]):
     """Standalone Textual application for launching the jellyfish screensaver."""
 
+    TITLE = "Context Palace — Screensaver"
+
     CSS = """
     Screen {
-        background: #030a16;
+        background: #0d1210;
         padding: 0;
         margin: 0;
+    }
+    Screen.theme-light {
+        background: #e8efe6;
     }
     """
 
@@ -832,19 +1107,25 @@ class JellyfishScreensaverApp(App[None]):
         self,
         *,
         color_mode: ColorMode = "auto",
+        theme_mode: ThemeMode = "dark",
         fps: float = DEFAULT_FPS,
         show_hint: bool = True,
         seed: int = 42,
     ) -> None:
         super().__init__()
         self._color_mode: ColorMode = color_mode
+        self._theme_mode: ThemeMode = "light" if theme_mode == "light" else "dark"
         self._fps: float = fps
         self._show_hint: bool = show_hint
         self._seed: int = seed
 
+    def on_mount(self) -> None:
+        self.screen.set_class(self._theme_mode == "light", "theme-light")
+
     def compose(self) -> ComposeResult:
         yield JellyfishScreensaverWidget(
             color_mode=self._color_mode,
+            theme_mode=self._theme_mode,
             fps=self._fps,
             show_hint=self._show_hint,
             seed=self._seed,
@@ -867,11 +1148,17 @@ def render_screensaver_snapshot(
     height: int = 24,
     t: float = 1.5,
     color_mode: ColorMode = "auto",
+    theme_mode: ThemeMode = "dark",
     show_hint: bool = True,
     seed: int = 42,
 ) -> str:
     """Render a single static frame to an ANSI/plain string for previews or CI."""
-    scene = JellyfishScene(color_mode=color_mode, seed=seed, show_hint=show_hint)
+    scene = JellyfishScene(
+        color_mode=color_mode,
+        theme_mode=theme_mode,
+        seed=seed,
+        show_hint=show_hint,
+    )
     frame = scene.render_frame(width, height, t)
     color_system: Optional[Literal["standard", "256", "truecolor", "windows"]]
     if scene.color_mode == "mono":
@@ -896,6 +1183,7 @@ def render_screensaver_snapshot(
 def run_screensaver(
     *,
     color_mode: ColorMode = "auto",
+    theme_mode: ThemeMode = "dark",
     fps: float = DEFAULT_FPS,
     snapshot: bool = False,
     width: int = 80,
@@ -911,6 +1199,7 @@ def run_screensaver(
                 height=height,
                 t=1.5,
                 color_mode=color_mode,
+                theme_mode=theme_mode,
                 show_hint=show_hint,
                 seed=seed,
             )
@@ -919,6 +1208,7 @@ def run_screensaver(
 
     app = JellyfishScreensaverApp(
         color_mode=color_mode,
+        theme_mode=theme_mode,
         fps=fps,
         show_hint=show_hint,
         seed=seed,
