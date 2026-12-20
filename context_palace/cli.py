@@ -1034,6 +1034,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tui.add_argument("--search", type=str, default="", help="Filter concepts by query")
     p_tui.add_argument("--agent-id", type=str, default=None, help="Highlight selected agent")
     p_tui.add_argument("--theme", choices=["dark", "light"], default="dark", help="Color theme mode (dark or light, default: dark)")
+    p_tui.add_argument(
+        "--idle-screensaver",
+        type=float,
+        default=None,
+        help="Auto-start jellyfish screensaver after N seconds of idle input (default: 0 / OFF; env: CONTEXT_PALACE_IDLE_SCREENSAVER)",
+    )
 
     # 2. scan-agents
     p_scan = subparsers.add_parser(
@@ -1361,6 +1367,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--include-turns", action="store_true", help="Also search stored chat_turns via FTS5 BM25")
     p_search.add_argument("--json", action="store_true", help="Output structured JSON")
 
+    # 16. screensaver (deep-sea animated jellyfish terminal screensaver)
+    p_screensaver = subparsers.add_parser(
+        "screensaver",
+        help="Launch the calming deep-sea jellyfish terminal screensaver (any key to exit)",
+    )
+    p_screensaver.add_argument(
+        "--color-mode",
+        choices=["auto", "truecolor", "256", "mono"],
+        default="auto",
+        help="Terminal color mode (default: auto; falls back from truecolor -> 256 -> mono)",
+    )
+    p_screensaver.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Target animation frame rate, capped at 30 FPS (default: 30)",
+    )
+    p_screensaver.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Render a single static frame to stdout and exit",
+    )
+    p_screensaver.add_argument(
+        "--width",
+        type=int,
+        default=80,
+        help="Columns for --snapshot output (default: 80)",
+    )
+    p_screensaver.add_argument(
+        "--height",
+        type=int,
+        default=24,
+        help="Rows for --snapshot output (default: 24)",
+    )
+    p_screensaver.add_argument(
+        "--no-hint",
+        action="store_true",
+        help="Hide the bottom exit hint text",
+    )
+
     return parser
 
 
@@ -1371,6 +1417,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(filtered_argv)
     if args.db:
         db_path = args.db
+
+    if args.subcommand == "screensaver":
+        from context_palace.screensaver import run_screensaver
+
+        return run_screensaver(
+            color_mode=args.color_mode,
+            fps=float(args.fps),
+            snapshot=bool(args.snapshot),
+            width=int(args.width),
+            height=int(args.height),
+            show_hint=not bool(args.no_hint),
+        )
 
     comps = _load_components(db_path)
     lake = comps["lake"]
@@ -1406,7 +1464,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             except ImportError:
                 run_textual_tui = None  # type: ignore[assignment]
             if run_textual_tui is not None:
-                run_textual_tui(tui, search_query=search_val or "", theme_mode=theme_val)
+                idle_raw = getattr(args, "idle_screensaver", None)
+                if idle_raw is None:
+                    env_idle = os.environ.get("CONTEXT_PALACE_IDLE_SCREENSAVER", "").strip()
+                    if env_idle:
+                        try:
+                            idle_raw = float(env_idle)
+                        except ValueError:
+                            idle_raw = 0.0
+                    else:
+                        idle_raw = 0.0
+                run_textual_tui(
+                    tui,
+                    search_query=search_val or "",
+                    theme_mode=theme_val,
+                    idle_screensaver_seconds=max(0.0, float(idle_raw or 0.0)),
+                )
                 return 0
         tui.run_interactive()
         return 0

@@ -4653,6 +4653,8 @@ class ContextPalaceApp(App[None]):
         Binding("slash", "focus_nl_agent", "NL Agent", show=False),
         Binding("escape", "blur_nl_agent", "Blur", show=False),
         Binding("k", "toggle_theme", "Theme"),
+        Binding("S", "open_screensaver", "Screensaver"),
+        Binding("ctrl+j", "open_screensaver", "Screensaver", show=False),
         Binding("g", "open_crud_hub", "CRUD Hub", show=False),
         Binding("q", "quit", "Quit"),
     ]
@@ -4663,6 +4665,8 @@ class ContextPalaceApp(App[None]):
         search_query: str = "",
         refresh_seconds: Optional[float] = None,
         theme_mode: Optional[str] = None,
+        idle_screensaver_seconds: float = 0.0,
+        screensaver_color_mode: str = "auto",
     ) -> None:
         super().__init__()
         self.tui = tui
@@ -4672,6 +4676,10 @@ class ContextPalaceApp(App[None]):
             self.tui.theme_mode = "dark"
         self.search_query = search_query
         self.refresh_seconds = self.REFRESH_SECONDS if refresh_seconds is None else refresh_seconds
+        self.idle_screensaver_seconds: float = max(0.0, float(idle_screensaver_seconds or 0.0))
+        self.screensaver_color_mode: str = screensaver_color_mode
+        self._last_activity_ts: float = time_monotonic()
+        self._screensaver_active: bool = False
         self.last_data: Any = None
         self.pane_renderables: Dict[str, Any] = {}
         self._theme_pane_cache: Dict[Tuple[Any, ...], Tuple[Any, _CachedRichVisual]] = {}
@@ -4712,6 +4720,10 @@ class ContextPalaceApp(App[None]):
         if self.refresh_seconds and self.refresh_seconds > 0:
             self._schedule_background_sync(explicit=False)
             self.set_interval(self.refresh_seconds, self._on_periodic_refresh)
+        if self.idle_screensaver_seconds > 0:
+            self._last_activity_ts = time_monotonic()
+            poll_interval = min(1.0, max(0.05, self.idle_screensaver_seconds / 4.0))
+            self.set_interval(poll_interval, self._check_idle_screensaver)
 
     def on_unmount(self) -> None:
         with self._sync_lock:
@@ -4868,7 +4880,39 @@ class ContextPalaceApp(App[None]):
             cur = getattr(cur, "parent", None)
         return None
 
+    def _touch_activity(self) -> None:
+        self._last_activity_ts = time_monotonic()
+
+    def on_key(self, _event: Any) -> None:
+        self._touch_activity()
+
+    def on_mouse_move(self, _event: Any) -> None:
+        self._touch_activity()
+
+    def _check_idle_screensaver(self) -> None:
+        if self.idle_screensaver_seconds <= 0 or self._screensaver_active:
+            return
+        if (time_monotonic() - self._last_activity_ts) >= self.idle_screensaver_seconds:
+            self.action_open_screensaver()
+
+    def action_open_screensaver(self) -> None:
+        if self._screensaver_active:
+            return
+        from context_palace.screensaver import JellyfishScreensaverScreen
+
+        self._screensaver_active = True
+
+        def _on_dismiss(_result: Any) -> None:
+            self._screensaver_active = False
+            self._touch_activity()
+
+        self.push_screen(
+            JellyfishScreensaverScreen(color_mode=self.screensaver_color_mode),  # type: ignore[arg-type]
+            _on_dismiss,
+        )
+
     def on_mouse_down(self, event: Any) -> None:
+        self._touch_activity()
         self._mouse_down_pane = self._find_pane_id_at(event.screen_x, event.screen_y)
 
     def on_mouse_up(self, event: Any) -> None:
@@ -5594,5 +5638,17 @@ class ContextPalaceApp(App[None]):
         )
 
 
-def run_textual_tui(tui: Any, search_query: str = "", theme_mode: Optional[str] = None) -> None:
-    ContextPalaceApp(tui, search_query=search_query, theme_mode=theme_mode).run()
+def run_textual_tui(
+    tui: Any,
+    search_query: str = "",
+    theme_mode: Optional[str] = None,
+    idle_screensaver_seconds: float = 0.0,
+    screensaver_color_mode: str = "auto",
+) -> None:
+    ContextPalaceApp(
+        tui,
+        search_query=search_query,
+        theme_mode=theme_mode,
+        idle_screensaver_seconds=idle_screensaver_seconds,
+        screensaver_color_mode=screensaver_color_mode,
+    ).run()
