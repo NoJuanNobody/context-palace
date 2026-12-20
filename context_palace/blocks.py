@@ -11,11 +11,13 @@ Pure functions only (no Textual imports) so the layout and rendering can be unit
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 
@@ -165,6 +167,32 @@ class Well:
         return self.pct >= COMPACT_AT
 
 
+def sort_blocks(
+    blocks: Sequence[Block],
+    sort_by: str = "recent",
+    kind_filter: Optional[str] = None,
+) -> List[Block]:
+    """Filter and sort an already-built sequence of Blocks in memory (<1 ms for 1k+ blocks)."""
+    out = [b for b in blocks if b.kind == kind_filter] if kind_filter else list(blocks)
+    mode = (sort_by or "recent").strip().lower()
+    if mode in ("color", "colour", "kind"):
+        out.sort(
+            key=lambda b: (
+                _KIND_ORDER.get(b.kind, len(KINDS)),
+                0 if b.pinned else 1,
+                -b.updated_at,
+                b.name.lower(),
+            )
+        )
+    elif mode == "pinned":
+        out.sort(key=lambda b: (0 if b.pinned else 1, -b.updated_at, b.name.lower()))
+    elif mode in ("tokens", "size"):
+        out.sort(key=lambda b: (-b.tokens, -b.updated_at, b.name.lower()))
+    else:
+        out.sort(key=lambda b: b.updated_at, reverse=True)
+    return out
+
+
 def build_blocks(
     nodes: Iterable[Any],
     conflicted_node_ids: Optional[Set[str]] = None,
@@ -201,23 +229,7 @@ def build_blocks(
                 summary_tokens=estimate_tokens(f"{sum_info['short_topic']} {sum_info['plain_english']}"),
             )
         )
-    mode = (sort_by or "recent").strip().lower()
-    if mode in ("color", "colour", "kind"):
-        out.sort(
-            key=lambda b: (
-                _KIND_ORDER.get(b.kind, len(KINDS)),
-                0 if b.pinned else 1,
-                -b.updated_at,
-                b.name.lower(),
-            )
-        )
-    elif mode == "pinned":
-        out.sort(key=lambda b: (0 if b.pinned else 1, -b.updated_at, b.name.lower()))
-    elif mode in ("tokens", "size"):
-        out.sort(key=lambda b: (-b.tokens, -b.updated_at, b.name.lower()))
-    else:
-        out.sort(key=lambda b: b.updated_at, reverse=True)
-    return out
+    return sort_blocks(out, sort_by=sort_by)
 
 
 def layout_wall(blocks: Sequence[Block], width: int) -> List[List[Placed]]:
@@ -321,20 +333,23 @@ class CellGrid:
 
     def to_text(self) -> Text:
         out = Text(no_wrap=True, overflow="crop")
+        append = out.append
+        base = self.base
+        last_y = self.h - 1
         for y in range(self.h):
-            run, run_style = "", None
-            for x in range(self.w):
-                st = self.st[y][x]
-                if run_style is None or st == run_style:
-                    run += self.ch[y][x]
+            row_ch = self.ch[y]
+            row_st = self.st[y]
+            run_start = 0
+            run_style = row_st[0]
+            for x in range(1, self.w):
+                st = row_st[x]
+                if st is not run_style and st != run_style:
+                    append("".join(row_ch[run_start:x]), run_style)
+                    run_start = x
                     run_style = st
-                else:
-                    out.append(run, run_style)
-                    run, run_style = self.ch[y][x], st
-            if run:
-                out.append(run, run_style)
-            if y < self.h - 1:
-                out.append("\n", self.base)
+            append("".join(row_ch[run_start:]), run_style)
+            if y < last_y:
+                append("\n", base)
         return out
 
 
@@ -395,6 +410,7 @@ def draw_brick(
             g.put(x + 3, y + 1, fmt_tokens(block.tokens), _st(dim, bgc, meta=meta))
 
 
+@functools.lru_cache(maxsize=256)
 def _blend(c1: str, c2: str, t: float) -> str:
     a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
     b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
@@ -459,6 +475,185 @@ def render_lake(
             draw_brick(g, gutter + p.x, y, p.w, p.block, mode, bg, ink, state,
                        meta=_click_meta("click_block", ci, bi, block=f"{ci}:{bi}"))
     return g.to_text()
+
+
+def render_lake_line_segments(
+    y: int,
+    courses: Sequence[Sequence[Placed]],
+    width: int,
+    height: int,
+    mode: str,
+    bg: str,
+    ink: str,
+    ink45: str,
+    ink16: str,
+    selected: Optional[Tuple[int, int]] = None,
+    lifted_node_id: Optional[str] = None,
+    now: Optional[float] = None,
+) -> List[Segment]:
+    """Render a single row `y` of the lake wall directly into Rich Segments (O(bricks_in_row))."""
+    w = max(1, width)
+    base = Style(color=ink, bgcolor=bg)
+    h, top = lake_geometry(courses, height)
+    if y < 0 or y >= h:
+        return [Segment(" " * w, base)]
+
+    if not courses:
+        if y == max(0, h // 2):
+            msg = "(lake is empty — run `context-palace scan-agents --ingest` or [c] Create)"
+            avail = max(0, w - 2)
+            shown = msg[:avail]
+            segs = [Segment("  ", base), Segment(shown, Style(color=ink45, bgcolor=bg))]
+            rem = w - 2 - len(shown)
+            if rem > 0:
+                segs.append(Segment(" " * rem, base))
+            return segs
+        return [Segment(" " * w, base)]
+
+    rel = y - top
+    if rel < 0:
+        return [Segment(" " * w, base)]
+    ci = rel // 3
+    sub = rel % 3
+    if ci >= len(courses):
+        return [Segment(" " * w, base)]
+
+    course = courses[ci]
+    gutter = LAKE_GUTTER
+    segs: List[Segment] = []
+
+    # Left gutter (cols 0..9)
+    if sub == 0:
+        now_ts = time.time() if now is None else now
+        last = ci == len(courses) - 1 and len(courses) > 1
+        age = "bedrock" if last else fmt_age(now_ts - max(p.block.updated_at for p in course))
+        age_s = f"{age:>8}"
+        if w <= 8:
+            return [Segment(age_s[:w], Style(color=ink45, bgcolor=bg))]
+        segs.append(Segment(age_s, Style(color=ink45, bgcolor=bg)))
+        if w == 9:
+            segs.append(Segment(" ", base))
+            return segs
+        segs.append(Segment(" ", base))
+        segs.append(Segment("┤", Style(color=ink16, bgcolor=bg)))
+    else:
+        if w < gutter:
+            return [Segment(" " * w, base)]
+        segs.append(Segment(" " * (gutter - 1), base))
+        if ci < len(courses) - 1:
+            segs.append(Segment("│", Style(color=ink16, bgcolor=bg)))
+        else:
+            segs.append(Segment(" ", base))
+
+    if sub == 2:
+        rem = w - gutter
+        if rem > 0:
+            segs.append(Segment(" " * rem, base))
+        return segs
+
+    cur_x = gutter
+    kind_palette = KIND_COLORS[mode]
+
+    for bi, p in enumerate(course):
+        bx = gutter + p.x
+        if bx >= w:
+            break
+        if bx > cur_x:
+            segs.append(Segment(" " * (bx - cur_x), base))
+            cur_x = bx
+        bw = min(p.w, w - cur_x)
+        if bw <= 0:
+            continue
+        block = p.block
+        if lifted_node_id and block.node_id == lifted_node_id:
+            state = "hole"
+        elif selected == (ci, bi):
+            state = "selected"
+        else:
+            state = "hot" if block.hot else "cold"
+
+        hb, hf, cb, cf, gc = kind_palette[block.kind]
+        meta = _click_meta("click_block", ci, bi, block=f"{ci}:{bi}")
+
+        if state == "hole":
+            dash = Style(color=gc, bgcolor=bg, meta=meta)
+            if sub == 0:
+                if p.w >= 2:
+                    raw = "┌" + "┄" * (p.w - 2) + "┐"
+                else:
+                    raw = "┌"[:p.w]
+                if p.w > 2:
+                    lifted_lbl = " lifted "
+                    # Overwrite at offset 2 just like draw_brick
+                    l_end = min(p.w, 2 + len(lifted_lbl))
+                    pre = raw[:min(2, bw)]
+                    mid = lifted_lbl[:max(0, min(bw, l_end) - 2)]
+                    post = raw[min(bw, l_end):bw]
+                    if pre:
+                        segs.append(Segment(pre, dash))
+                    if mid:
+                        segs.append(Segment(mid, Style(color=gc, bgcolor=bg, bold=True, meta=meta)))
+                    if post:
+                        segs.append(Segment(post, dash))
+                else:
+                    segs.append(Segment(raw[:bw], dash))
+            else:
+                raw = ("└" + "┄" * (p.w - 2) + "┘") if p.w >= 2 else "└"[:p.w]
+                segs.append(Segment(raw[:bw], dash))
+            cur_x += bw
+            continue
+
+        if state == "selected":
+            bgc, fgc, glc = ink, bg, gc
+        elif state == "hot":
+            bgc, fgc, glc = hb, hf, hf
+        else:
+            bgc, fgc, glc = cb, cf, cf
+
+        fill_st = Style(color=fgc, bgcolor=bgc, meta=meta)
+        if sub == 0:
+            label = block.name if len(block.name) <= p.w - 4 else block.name[: max(1, p.w - 5)] + "…"
+            gl_st = Style(color=(glc if state != "selected" else gc), bgcolor=bgc, bold=True, meta=meta)
+            lbl_st = Style(color=fgc, bgcolor=bgc, bold=(state != "cold"), meta=meta)
+            # Layout within brick: [0]=' ', [1]=glyph, [2]=' ', [3..3+len(label)]=label, rest=' '
+            if bw >= 1:
+                segs.append(Segment(" ", fill_st))
+            if bw >= 2:
+                segs.append(Segment(GLYPH[block.kind], gl_st))
+            if bw >= 3:
+                segs.append(Segment(" ", fill_st))
+            if bw > 3:
+                shown = label[: bw - 3]
+                if shown:
+                    segs.append(Segment(shown, lbl_st))
+                pad = (bw - 3) - len(shown)
+                if pad > 0:
+                    segs.append(Segment(" " * pad, fill_st))
+        else:
+            meta_txt = f"{fmt_tokens(block.tokens)}  {block.confidence:.2f}"
+            if block.pinned:
+                meta_txt += "  ● pin"
+            shown_meta = ""
+            if p.w - 4 >= len(meta_txt):
+                shown_meta = meta_txt
+            elif p.w - 4 >= 5:
+                shown_meta = fmt_tokens(block.tokens)
+            if shown_meta and bw > 3:
+                dim = _blend(fgc, bgc, 0.3)
+                dim_st = Style(color=dim, bgcolor=bgc, meta=meta)
+                segs.append(Segment("   ", fill_st))
+                shown = shown_meta[: bw - 3]
+                segs.append(Segment(shown, dim_st))
+                pad = (bw - 3) - len(shown)
+                if pad > 0:
+                    segs.append(Segment(" " * pad, fill_st))
+            else:
+                segs.append(Segment(" " * bw, fill_st))
+        cur_x += bw
+
+    if cur_x < w:
+        segs.append(Segment(" " * (w - cur_x), base))
+    return segs
 
 
 @dataclass

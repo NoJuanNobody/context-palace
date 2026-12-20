@@ -9,6 +9,7 @@ inspection is safe to run in a worker thread.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from pathlib import Path
@@ -51,6 +52,9 @@ class SessionReportCache:
         self._loader = loader
         self._post = post or (lambda fn: fn())
         self._threaded = threaded
+        self._executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="cp-xray") if threaded else None
+        )
         self._clock = clock
         self._lock = threading.Lock()
         self._reports: Dict[str, Dict[str, Any]] = {}
@@ -105,8 +109,8 @@ class SessionReportCache:
         if cached is not None:
             on_ready(cached)
             return
-        if self._threaded:
-            threading.Thread(target=self._run, args=(agent_id, gen, turn_limit), daemon=True).start()
+        if self._threaded and self._executor is not None:
+            self._executor.submit(self._run, agent_id, gen, turn_limit)
         else:
             self._run(agent_id, gen, turn_limit)
 

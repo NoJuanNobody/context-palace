@@ -9,6 +9,8 @@ the Bitemporal Knowledge Graph, Relationships & Consensus Audit log, and full CR
 from __future__ import annotations
 
 import inspect
+import os
+import sys
 import time
 from typing import Any, Dict, List, Optional
 
@@ -123,6 +125,37 @@ from context_palace.retrieval import (
     default_capsule_sidecar_path,
     queue_session_capsule_inject,
 )
+from context_palace import terminal_dispatch as _terminal_dispatch
+from context_palace.terminal_dispatch import dispatch_terminal_compact
+
+_ORIG_DISPATCH_TERMINAL_COMPACT = dispatch_terminal_compact
+
+
+def _detect_caller_tty() -> Optional[str]:
+    """Return the caller's TTY device path if stdin is a TTY, else None."""
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            return os.ttyname(sys.stdin.fileno())
+    except Exception:
+        pass
+    return None
+
+
+def _format_dispatch_note(dispatch_res: Dict[str, Any]) -> str:
+    """Format a concise status suffix for a terminal `/compact` dispatch result."""
+    if dispatch_res.get("dispatched"):
+        backend = dispatch_res.get("backend") or "terminal"
+        target = dispatch_res.get("target") or ""
+        return f"Dispatched /compact -> {backend} ({target})"
+    reason = str(dispatch_res.get("reason") or dispatch_res.get("status") or "skipped")
+    status = str(dispatch_res.get("status") or "skipped")
+    if reason == "dry_run":
+        backend = dispatch_res.get("backend") or "terminal"
+        target = dispatch_res.get("target") or ""
+        return f"/compact dry_run -> {backend} ({target})"
+    if status == "error":
+        return f"/compact failed ({reason})"
+    return f"/compact skipped ({reason})"
 
 
 # Graceful optional imports for inventory and conversational engine
@@ -302,20 +335,38 @@ class MemoryPalaceTUI:
         self.chat_history: List[Dict[str, Any]] = []
         self.last_capsule: Optional[Dict[str, Any]] = None
         self.last_output: List[str] = []
+        self._sessions_synced_at: float = 0.0
 
-    def _fetch_agent_sessions(self) -> List[AgentSession]:
-        try:
-            from context_palace.model_registry import sync_live_agent_sessions
+    def sync_sessions_now(self) -> List[AgentSession]:
+        """Explicitly reconcile live OS agent sessions into the lake (may take ~1-3s)."""
+        return self._fetch_agent_sessions(force_sync=True)
 
-            raw = sync_live_agent_sessions(self.lake, self.registry)
-        except Exception:
-            raw = []
+    def _fetch_agent_sessions(self, force_sync: bool = False) -> List[AgentSession]:
+        raw: List[AgentSession] = []
+        if force_sync:
+            try:
+                from context_palace.model_registry import sync_live_agent_sessions
+
+                raw = sync_live_agent_sessions(self.lake, self.registry)
+                self._sessions_synced_at = time.monotonic()
+            except Exception:
+                raw = []
+        if not raw:
             if hasattr(self.lake, "list_agent_sessions"):
                 sessions = self.lake.list_agent_sessions()
                 raw = list(sessions) if sessions else []
             elif hasattr(self.lake, "get_agent_sessions"):
                 sessions = self.lake.get_agent_sessions()
                 raw = list(sessions) if sessions else []
+            # If the lake has zero sessions and we haven't synced yet, try a one-time sync
+            if not raw and not force_sync and self._sessions_synced_at == 0.0:
+                self._sessions_synced_at = time.monotonic()
+                try:
+                    from context_palace.model_registry import sync_live_agent_sessions
+
+                    raw = sync_live_agent_sessions(self.lake, self.registry)
+                except Exception:
+                    pass
 
         cleaned: List[AgentSession] = []
         for s in raw:
@@ -336,7 +387,19 @@ class MemoryPalaceTUI:
         edges: List[RelationEdge] = []
         conflicts: List[ConflictResolutionEvent] = []
 
-        if as_of is not None and hasattr(self.lake, "snapshot"):
+        q_strip = (search_query or "").strip()
+        if q_strip and self.retriever is not None and hasattr(self.retriever, "search_memory"):
+            search_res = self.retriever.search_memory(
+                query=q_strip,
+                top_k=50,
+                hops=1,
+                as_of=as_of,
+                include_pinned=False,
+                mode="hybrid",
+            )
+            nodes = list(search_res.nodes)
+            edges = list(search_res.edges)
+        elif as_of is not None and hasattr(self.lake, "snapshot"):
             snap = _call_compatible(self.lake, as_of=as_of) if callable(self.lake) else _call_compatible(self.lake.snapshot, as_of=as_of)
             if isinstance(snap, dict):
                 raw_nodes = snap.get("nodes", snap.get("concepts", []))
@@ -397,8 +460,8 @@ class MemoryPalaceTUI:
             elif hasattr(self.lake, "get_conflict_events"):
                 conflicts = list(_call_compatible(self.lake.get_conflict_events))
 
-        if search_query:
-            q_lower = search_query.lower()
+        if q_strip and not (self.retriever is not None and hasattr(self.retriever, "search_memory")) and not hasattr(self.lake, "search_concepts"):
+            q_lower = q_strip.lower()
             nodes = [
                 n
                 for n in nodes
@@ -592,9 +655,63 @@ class MemoryPalaceTUI:
         if not cmd_str:
             return {"status": "ok", "message": "empty command"}
 
-        parts = cmd_str.split(maxsplit=1)
-        action = parts[0].lower()
-        arg = parts[1] if len(parts) > 1 else ""
+        if cmd_str.startswith("/"):
+            action = "search"
+            arg = cmd_str[1:].strip()
+        else:
+            parts = cmd_str.split(maxsplit=1)
+            action = parts[0].lower()
+            arg = parts[1] if len(parts) > 1 else ""
+
+        if action in ("search", "find", "bm25", "graphrag"):
+            search_mode = action if action in ("bm25", "graphrag") else "hybrid"
+            query_text = arg.strip()
+            if self.retriever is not None and hasattr(self.retriever, "search_memory"):
+                res = self.retriever.search_memory(
+                    query=query_text,
+                    top_k=12,
+                    hops=0 if search_mode == "bm25" else 1,
+                    as_of=self.as_of,
+                    mode=search_mode,
+                )
+                hits_dicts = [h.to_dict() for h in res.hits]
+                self.status_message = (
+                    f"Search ({res.mode}) matched {len(res.hits)} node(s), {len(res.edges)} edge(s) for {query_text!r}"
+                )
+                self.last_output = [
+                    f"palace$ {action} {query_text}  → {len(res.hits)} hit(s) · {len(res.communities)} community(ies)",
+                    *[
+                        f"  - {h['canonical_name']} (score={h['score']:.3f}, bm25={h['bm25_score']:.3f}, ppr={h['ppr_score']:.3f}): {h['active_value'][:80]}"
+                        for h in hits_dicts[:6]
+                    ],
+                ]
+                return {
+                    "status": "ok",
+                    "action": "search",
+                    "mode": res.mode,
+                    "query": query_text,
+                    "count": len(res.hits),
+                    "hits": hits_dicts,
+                    "communities": [c.to_dict() for c in res.communities],
+                    "paths": [p.to_dict() for p in res.paths],
+                    "context_text": res.context_text,
+                    "message": self.status_message,
+                }
+            matched = (
+                list(_call_compatible(self.lake.search_concepts, query_text, limit=12))
+                if hasattr(self.lake, "search_concepts")
+                else []
+            )
+            self.status_message = f"Search matched {len(matched)} node(s) for {query_text!r}"
+            return {
+                "status": "ok",
+                "action": "search",
+                "mode": "fts5",
+                "query": query_text,
+                "count": len(matched),
+                "hits": [n.to_dict() for n in matched],
+                "message": self.status_message,
+            }
 
         if action in ("l", "list-all", "ls"):
             nodes, edges, _ = self._fetch_concepts_and_edges(as_of=self.as_of)
@@ -1121,7 +1238,6 @@ class MemoryPalaceTUI:
             return execute_natural_language_agent_turn(self, instruction, default_node_name=default_node)
 
         if action_key == "dnd":
-            import os
             import re
             from context_palace.secrets import scrub_metadata, scrub_text
             from context_palace.summarizer import get_session_topic_summary, summarize_concept
@@ -1464,7 +1580,12 @@ class MemoryPalaceTUI:
                 raise ValueError("Missing 'agent_id' in payload for compact action.")
             query = str(payload.get("query") or "context compaction")
             sidecar_out = str(payload.get("sidecar_path") or default_capsule_sidecar_path(agent_id))
+            dispatch = bool(payload.get("dispatch", False))
+            force_dispatch = bool(payload.get("force_dispatch", False))
+            dry_run = bool(payload.get("dry_run", False))
+
             sess = self.lake.get_agent_session(agent_id) if hasattr(self.lake, "get_agent_session") else None
+            res_dict: Optional[Dict[str, Any]] = None
             if sess is not None and isinstance(sess.metadata, dict):
                 injected = list(sess.metadata.get("injected_concepts") or [])
                 auto_pinned = set(sess.metadata.get("injection_auto_pinned") or [])
@@ -1476,30 +1597,61 @@ class MemoryPalaceTUI:
                 )
                 if fusible >= 2:
                     comp_res = self.execute_key_action("dnd", {"op": "compact_window", "agent_id": agent_id})
-                    return {
+                    res_dict = {
                         **comp_res,
                         "action": "compact_and_inject",
                         "queued": True,
                     }
-            cap_res = self.execute_key_action(
-                "p",
-                {
+
+            if res_dict is None:
+                cap_res = self.execute_key_action(
+                    "p",
+                    {
+                        "agent_id": agent_id,
+                        "query": query,
+                        "sidecar_path": sidecar_out,
+                        "reason": "compact_inject",
+                    },
+                )
+                self.status_message = f"Injected compact capsule for '{agent_id}' -> {cap_res.get('sidecar_path') or sidecar_out}"
+                res_dict = {
+                    "status": "ok",
+                    "action": "compact_and_inject",
                     "agent_id": agent_id,
-                    "query": query,
-                    "sidecar_path": sidecar_out,
-                    "reason": "compact_inject",
-                },
-            )
-            self.status_message = f"Injected compact capsule for '{agent_id}' -> {cap_res.get('sidecar_path') or sidecar_out}"
-            return {
-                "status": "ok",
-                "action": "compact_and_inject",
-                "agent_id": agent_id,
-                "fused_count": 0,
-                "capsule": cap_res.get("capsule"),
-                "sidecar_path": cap_res.get("sidecar_path") or sidecar_out,
-                "queued": True,
-            }
+                    "fused_count": 0,
+                    "capsule": cap_res.get("capsule"),
+                    "sidecar_path": cap_res.get("sidecar_path") or sidecar_out,
+                    "queued": True,
+                }
+
+            if dispatch:
+                if sess is not None:
+                    dispatch_fn = (
+                        dispatch_terminal_compact
+                        if dispatch_terminal_compact is not _ORIG_DISPATCH_TERMINAL_COMPACT
+                        else _terminal_dispatch.dispatch_terminal_compact
+                    )
+                    dispatch_res = dispatch_fn(
+                        sess,
+                        force=force_dispatch,
+                        dry_run=dry_run,
+                        self_tty=_detect_caller_tty(),
+                        self_pid=os.getpid(),
+                    )
+                else:
+                    dispatch_res = {
+                        "status": "skipped",
+                        "dispatched": False,
+                        "backend": "none",
+                        "target": "",
+                        "command": "/compact",
+                        "reason": "session_not_found",
+                        "detail": f"Agent session {agent_id!r} not found in lake; capsule queued only.",
+                    }
+                res_dict["dispatch"] = dispatch_res
+                self.status_message = f"{self.status_message}; {_format_dispatch_note(dispatch_res)}"
+
+            return res_dict
 
         raise ValueError(f"Unsupported key action: {key!r}")
 

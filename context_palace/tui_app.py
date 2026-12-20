@@ -27,7 +27,7 @@ from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.blocks_commands import BlocksCommands
-from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, HoverTip, PeekCard
+from context_palace.blocks_widgets import BLOCKS_OVERLAY_CSS, HoverTip, LakeWallWidget, PeekCard
 from context_palace.context_menu import CONTEXT_MENU_CSS, ContextMenu
 from context_palace.compaction_banner import COMPACTION_BANNER_CSS, CompactionBanner
 from context_palace.summarizer import (
@@ -69,6 +69,26 @@ def _modal_click(base_style: str, action: str, *args: Any) -> Style:
     return Style.parse(base_style) + Style(meta=meta)
 
 
+def _compact_dispatch_clause(res: Dict[str, Any]) -> Optional[str]:
+    """Return a concise dispatch phrase for a compact result, or None if dispatch wasn't requested."""
+    disp = res.get("dispatch")
+    if not isinstance(disp, dict):
+        return None
+    if disp.get("dispatched"):
+        backend = disp.get("backend") or "terminal"
+        target = disp.get("target") or ""
+        return f"Dispatched /compact -> {backend} ({target})"
+    reason = str(disp.get("reason") or disp.get("status") or "skipped")
+    status = str(disp.get("status") or "skipped")
+    if reason == "dry_run":
+        backend = disp.get("backend") or "terminal"
+        target = disp.get("target") or ""
+        return f"/compact dry_run -> {backend} ({target})"
+    if status == "error":
+        return f"/compact failed ({reason})"
+    return f"/compact skipped ({reason})"
+
+
 def _format_compact_audit_lines(agent_id: str, res: Dict[str, Any]) -> List[str]:
     """Build concise audit lines for a completed compact/inject action."""
     fused = int(res.get("fused_count") or 0)
@@ -87,6 +107,13 @@ def _format_compact_audit_lines(agent_id: str, res: Dict[str, Any]) -> List[str]
         ]
     if sidecar:
         lines.append(f"  sidecar {sidecar} (queued for next turn)")
+    clause = _compact_dispatch_clause(res)
+    if clause is not None:
+        disp = res.get("dispatch") or {}
+        if disp.get("dispatched"):
+            lines.append(f"  {clause}")
+        else:
+            lines.append(f"  capsule queued; {clause}")
     return lines
 
 
@@ -99,8 +126,18 @@ def _apply_agent_crud_result(tui: Any, res: Dict[str, Any]) -> Tuple[str, Dict[s
     if op == "compact":
         pl = res["payload"]
         tui.execute_key_action("s", {"op": "upsert", **pl})
-        out = tui.execute_key_action("compact", {"agent_id": pl["agent_id"], "query": "context compaction"})
-        return f"Compacted & queued capsule for '{pl['agent_id']}'", out
+        out = tui.execute_key_action(
+            "compact",
+            {"agent_id": pl["agent_id"], "query": "context compaction", "dispatch": True},
+        )
+        clause = _compact_dispatch_clause(out)
+        if clause is None:
+            note = f"Compacted & queued capsule for '{pl['agent_id']}'"
+        elif (out.get("dispatch") or {}).get("dispatched"):
+            note = f"{clause}; capsule queued for '{pl['agent_id']}'"
+        else:
+            note = f"Queued compact capsule for '{pl['agent_id']}'; {clause}"
+        return note, out
     if op == "delete":
         out = tui.execute_key_action("s", {"op": "delete", "agent_id": res["agent_id"]})
         return f"Deleted session '{res['agent_id']}'", out
@@ -1045,12 +1082,19 @@ class CrudHubScreen(ModalScreen[Optional[Dict[str, Any]]]):
         self.dismiss({"next": "edit_agent", "agent_id": agent_id})
 
     def action_compact_agent(self, agent_id: str) -> None:
-        res = self.tui.execute_key_action("compact", {"agent_id": agent_id, "query": "compaction"})
+        res = self.tui.execute_key_action(
+            "compact", {"agent_id": agent_id, "query": "compaction", "dispatch": True}
+        )
+        sidecar = res.get("sidecar_path") or "sidecar"
+        clause = _compact_dispatch_clause(res)
+        if clause is None:
+            msg = f"Compacted & queued capsule for {agent_id} ({sidecar})"
+        elif (res.get("dispatch") or {}).get("dispatched"):
+            msg = f"{clause}; capsule queued for {agent_id} ({sidecar})"
+        else:
+            msg = f"Queued compact capsule for {agent_id} ({sidecar}); {clause}"
         try:
-            self.app.notify(
-                f"Compacted & queued capsule for {agent_id} ({res.get('sidecar_path') or 'sidecar'})",
-                timeout=5,
-            )
+            self.app.notify(msg, timeout=5)
         except Exception:
             pass
         self._render_hub()
@@ -1763,6 +1807,13 @@ class BlocksScreen(Screen[None]):
         self.refresh_seconds = refresh_seconds
         self.blocks: List[Any] = []
         self._all_blocks: List[Any] = []
+        self._by_name: Dict[str, Any] = {}
+        self._kind_counts: Dict[str, int] = {}
+        self._tok_all: int = 0
+        self._layout_width: int = 0
+        self._suppress_scroll_peek: bool = False
+        self._suggest_cache_key: Optional[Tuple[Any, ...]] = None
+        self._suggest_ranked: List[Any] = []
         self._block_meta: Dict[str, Dict[str, Any]] = {}
         self.courses: List[List[Any]] = []
         self.wells: List[Any] = []
@@ -1792,7 +1843,7 @@ class BlocksScreen(Screen[None]):
             yield CompactionBanner(id="blocks-banner")
             with Horizontal(id="blocks-body"):
                 with VerticalScroll(classes="bpane", id="blocks-lake-pane"):
-                    yield Static(id="blocks-lake")
+                    yield LakeWallWidget(id="blocks-lake")
                 with Vertical(classes="bpane", id="blocks-win-pane"):
                     yield Static(id="blocks-windows")
             yield Static(id="blocks-inspector")
@@ -1813,7 +1864,11 @@ class BlocksScreen(Screen[None]):
         # Bricks carry @click actions; keep Textual from restyling them as underlined links.
         for wid in ("#blocks-header", "#blocks-lake", "#blocks-windows", "#blocks-inspector", "#blocks-footer"):
             self.query_one(wid).auto_links = False
-        self.watch(self.query_one("#blocks-lake-pane"), "scroll_y", lambda *_: (self._hide_tip(), self._sync_peek()))
+        self.watch(
+            self.query_one("#blocks-lake-pane"),
+            "scroll_y",
+            lambda *_: (self._hide_tip(), None if self._suppress_scroll_peek else self._sync_peek()),
+        )
         self.reload()
         self.call_after_refresh(self._request_strata)  # is_mounted is still False inside on_mount
         self.call_after_refresh(self.render_all)
@@ -1836,10 +1891,33 @@ class BlocksScreen(Screen[None]):
         self.set_class(self.theme_name == "light", "theme-light")
 
     # ------------------------------------------------------------------ data
+    def _recompute_block_caches(self) -> None:
+        all_b = self._all_blocks
+        self._by_name = {b.name: b for b in all_b}
+        counts: Dict[str, int] = {}
+        tok = 0
+        for b in all_b:
+            counts[b.kind] = counts.get(b.kind, 0) + 1
+            tok += b.tokens
+        self._kind_counts = counts
+        self._tok_all = tok
+        self._layout_width = 0
+
+    def _apply_sort_filter(self) -> None:
+        from context_palace.blocks import sort_blocks
+
+        self._all_blocks = sort_blocks(self._all_blocks, sort_by=self.sort_by)
+        self.blocks = (
+            sort_blocks(self._all_blocks, sort_by=self.sort_by, kind_filter=self.kind_filter)
+            if self.kind_filter
+            else self._all_blocks
+        )
+        self._layout_width = 0
+
     def reload(self) -> None:
         import time as _time
 
-        from context_palace.blocks import build_blocks, build_wells
+        from context_palace.blocks import build_blocks, build_wells, sort_blocks
 
         lake = self.tui.lake
         nodes = lake.list_concepts(include_tombstoned=False) if hasattr(lake, "list_concepts") else []
@@ -1849,8 +1927,13 @@ class BlocksScreen(Screen[None]):
             for ev in lake.list_conflict_events():
                 if now - float(ev.resolved_at or 0) < BLOCK_CONTESTED_SECONDS:
                     contested.add(ev.node_id)
-        self.blocks = build_blocks(nodes, contested, now=now, kind_filter=self.kind_filter, sort_by=self.sort_by)
-        self._all_blocks = build_blocks(nodes, contested, now=now, sort_by=self.sort_by) if self.kind_filter else self.blocks
+        self._all_blocks = build_blocks(nodes, contested, now=now, sort_by=self.sort_by)
+        self.blocks = (
+            sort_blocks(self._all_blocks, sort_by=self.sort_by, kind_filter=self.kind_filter)
+            if self.kind_filter
+            else self._all_blocks
+        )
+        self._recompute_block_caches()
         self._block_meta = self._collect_block_meta(lake)
         self.wells = build_wells(self.tui._fetch_agent_sessions())
         keys = {w.key for w in self.wells}
@@ -1876,7 +1959,7 @@ class BlocksScreen(Screen[None]):
         if not self.is_mounted or self._xray_keys.get(agent_id) == key:
             return
         self._xray_keys[agent_id] = key
-        self.render_all()
+        self._render_wells(get_theme(self.theme_name))
 
     def _strata_for(self, wells: Sequence[Any]) -> Tuple[Dict[str, List[Any]], set]:
         from context_palace.blocks import StratumSeg
@@ -2002,12 +2085,23 @@ class BlocksScreen(Screen[None]):
         pane = self.query_one("#blocks-win-pane")
         return max(20, pane.content_size.width), max(12, pane.content_size.height)
 
-    def _relayout(self) -> None:
+    def _relayout(self, force: bool = False) -> None:
         from context_palace.blocks import layout_wall
 
         lw, _ = self._lake_size()
-        self.courses = layout_wall(self.blocks, lw - 10)
+        wall_w = lw - 10
+        if force or wall_w != self._layout_width or not self.courses:
+            self.courses = layout_wall(self.blocks, wall_w)
+            self._layout_width = wall_w
         if self.sel_node_id:
+            if self.courses:
+                ci, bi = self.sel
+                if (
+                    0 <= ci < len(self.courses)
+                    and 0 <= bi < len(self.courses[ci])
+                    and self.courses[ci][bi].block.node_id == self.sel_node_id
+                ):
+                    return
             for ci, course in enumerate(self.courses):
                 for bi, p in enumerate(course):
                     if p.block.node_id == self.sel_node_id:
@@ -2078,7 +2172,13 @@ class BlocksScreen(Screen[None]):
             return False
         self.target_key = wl.key
         self.tui.selected_agent_id = wl.agent_id
-        self.render_all()
+        if self.is_mounted:
+            th = get_theme(self.theme_name)
+            self._ensure_target_visible()
+            self._render_wells(th)
+            if self.grabbed is not None:
+                self._render_header(th)
+                self._render_inspector(th)
         self._request_strata()
         return True
 
@@ -2104,33 +2204,27 @@ class BlocksScreen(Screen[None]):
         self.app.push_screen(WindowsOverviewScreen(self.tui, self), lambda _: self.render_all())
 
     # ------------------------------------------------------------------ render
-    def render_all(self) -> None:
-        from context_palace.blocks import (
-            fmt_tokens,
-            render_lake,
-            render_next_strip,
-            render_wells,
-            suggest_blocks_for_well,
-        )
+    def _render_lake(self, th: Any, relayout: bool = True) -> None:
+        from context_palace.blocks import BLOCK_SORT_LABELS, fmt_tokens
 
-        if not self.is_mounted:
-            return
-        self._sync_theme()
-        th = get_theme(self.theme_name)
-        self._relayout()
-        self._ensure_target_visible()
+        if relayout:
+            self._relayout()
         lw, lh = self._lake_size()
-        self.query_one("#blocks-lake", Static).update(
-            render_lake(
-                self.courses, lw, lh, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
-                selected=None if self.grabbed else self.sel,
-                lifted_node_id=self.grabbed.node_id if self.grabbed else None,
-            )
+        self.query_one("#blocks-lake", LakeWallWidget).set_state(
+            self.courses,
+            lw,
+            lh,
+            self.theme_name,
+            th.bg,
+            th.ink,
+            th.ink_45,
+            th.ink_16,
+            selected=None if self.grabbed else self.sel,
+            lifted_node_id=self.grabbed.node_id if self.grabbed else None,
         )
-        from context_palace.blocks import BLOCK_SORT_LABELS
-
-        n_all = len(getattr(self, "_all_blocks", self.blocks))
-        tok_all = sum(b.tokens for b in getattr(self, "_all_blocks", self.blocks))
+        all_blocks = getattr(self, "_all_blocks", self.blocks)
+        n_all = len(all_blocks)
+        tok_all = self._tok_all if self._tok_all or not all_blocks else sum(b.tokens for b in all_blocks)
         sort_desc = (
             "newest on top"
             if self.sort_by == "recent"
@@ -2139,9 +2233,13 @@ class BlocksScreen(Screen[None]):
         self.query_one("#blocks-lake-pane").border_subtitle = (
             f"{len(self.blocks)}/{n_all} blocks · {fmt_tokens(tok_all)} tok · {sort_desc} · ↓ consensus bedrock"
         )
+
+    def _render_wells(self, th: Any) -> None:
+        from context_palace.blocks import render_next_strip, render_wells, suggest_blocks_for_well
+
         ww, wh = self._win_size()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
-        by_name = {b.name: b for b in all_blocks}
+        by_name = self._by_name if len(self._by_name) == len(all_blocks) else {b.name: b for b in all_blocks}
         strata, strata_loading = self._strata_for(self.visible_wells())
         if wh >= 22 and all_blocks:
             wells_txt = render_wells(
@@ -2150,9 +2248,18 @@ class BlocksScreen(Screen[None]):
                 target_key=self.target_key, ghost=self.grabbed,
                 strata=strata, strata_loading=strata_loading, offset=self.well_offset,
             )
-            suggested = suggest_blocks_for_well(all_blocks, self.target_well(), cycle_offset=self.suggest_offset, limit=3)
+            tw = self.target_well()
+            skey = (id(all_blocks), len(all_blocks), tw.agent_id if tw else None, len(tw.injected) if tw else 0)
+            if skey != self._suggest_cache_key:
+                self._suggest_ranked = suggest_blocks_for_well(all_blocks, tw, cycle_offset=0, limit=len(all_blocks) or 1)
+                self._suggest_cache_key = skey
+            if self._suggest_ranked:
+                off = self.suggest_offset % len(self._suggest_ranked)
+                suggested = (self._suggest_ranked[off:] + self._suggest_ranked[:off])[:3]
+            else:
+                suggested = []
             next_txt = render_next_strip(
-                suggested, self.target_well(), ww, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
+                suggested, tw, ww, self.theme_name, th.bg, th.ink, th.ink_45, th.ink_16,
             )
             win_renderable = Text.assemble(wells_txt, "\n", next_txt)
         else:
@@ -2164,16 +2271,34 @@ class BlocksScreen(Screen[None]):
             )
         self.query_one("#blocks-windows", Static).update(win_renderable)
         self.query_one("#blocks-win-pane").border_subtitle = self.pager_text()
-        insp = self.query_one("#blocks-inspector")
+
+    def _render_header(self, th: Any) -> None:
+        self.query_one("#blocks-header", Static).update(self._header(th))
+
+    def _render_inspector(self, th: Any) -> None:
+        insp = self.query_one("#blocks-inspector", Static)
         if self.grabbed is not None:
             insp.border_title = "DROP PREVIEW"
             insp.border_subtitle = "esc cancel · ⏎ drop full · s drop summary"
         else:
             insp.border_title = "SELECTED"
             insp.border_subtitle = "⏎ open · space grab · s summary · p pin"
-        self.query_one("#blocks-header", Static).update(self._header(th))
         insp.update(self._inspector(th))
+
+    def _render_footer(self, th: Any) -> None:
         self.query_one("#blocks-footer", Static).update(self._footer(th))
+
+    def render_all(self) -> None:
+        if not self.is_mounted:
+            return
+        self._sync_theme()
+        th = get_theme(self.theme_name)
+        self._render_lake(th, relayout=True)
+        self._ensure_target_visible()
+        self._render_wells(th)
+        self._render_header(th)
+        self._render_inspector(th)
+        self._render_footer(th)
         self._sync_peek()
 
     # ------------------------------------------------------------------ peek card
@@ -2261,10 +2386,11 @@ class BlocksScreen(Screen[None]):
 
         legend = Text()
         all_blocks = getattr(self, "_all_blocks", self.blocks)
+        kcounts = self._kind_counts if self._kind_counts or not all_blocks else None
         for k in KINDS:
             gc = KIND_COLORS[self.theme_name][k][4]
             on = self.kind_filter in (None, k)
-            n = sum(1 for b in all_blocks if b.kind == k)
+            n = kcounts.get(k, 0) if kcounts is not None else sum(1 for b in all_blocks if b.kind == k)
             cm = _modal_click(th.s_strong if on else th.s_28, "click_filter", k)
             legend.append(GLYPH[k] + " ", style=Style(color=gc if on else th.ink_28, bold=True) + Style(meta=cm.meta))
             legend.append(
@@ -2351,16 +2477,24 @@ class BlocksScreen(Screen[None]):
         )
         avail = self._pane_width("#blocks-footer")
         msg = getattr(self.tui, "status_message", "")
-        attempts = [("  ", True, 0), ("  ", False, 0)] + [(" ", False, d) for d in range(len(keys))]
-        for gap, with_msg, drop in attempts:
+        if msg:
+            msg_caps = (msg[:90], msg[:48])
+            attempts = [("  ", True, 0, msg_caps[0])]
+            for cap in msg_caps:
+                attempts.extend((" ", True, d, cap) for d in range(len(keys) + 1))
+            attempts.append(("  ", False, 0, ""))
+            attempts.extend((" ", False, d, "") for d in range(len(keys) + 1))
+        else:
+            attempts = [("  ", False, 0, "")] + [(" ", False, d, "") for d in range(len(keys) + 1)]
+        for gap, with_msg, drop, shown_msg in attempts:
             t = Text(no_wrap=True, overflow="ellipsis")
             for k, d in keys[: len(keys) - drop]:
                 t.append("[", style=th.s_45)
                 t.append(k, style=th.s_strong)
                 t.append("] ", style=th.s_45)
                 t.append(d + gap, style=th.s_ink)
-            if msg and with_msg:
-                t.append("│ " + msg[:90], style=th.s_45)
+            if with_msg and shown_msg:
+                t.append("│ " + shown_msg, style=th.s_45)
             if not avail or t.cell_len <= avail:
                 break
         return t
@@ -2369,20 +2503,29 @@ class BlocksScreen(Screen[None]):
     def action_move(self, direction: str) -> None:
         from context_palace.blocks import neighbor
 
+        th = get_theme(self.theme_name)
         if self.grabbed is not None:
             if direction in ("left", "right") and self.wells:
                 keys = [w.key for w in self.wells]
                 i = keys.index(self.target_key) if self.target_key in keys else 0
                 i = (i + (1 if direction == "right" else -1)) % len(keys)
                 self.target_key = keys[i]
-                self.render_all()
+                self._ensure_target_visible()
+                self._render_wells(th)
+                self._render_header(th)
+                self._render_inspector(th)
             return
-        self.sel = neighbor(self.courses, self.sel, direction)
+        new_sel = neighbor(self.courses, self.sel, direction)
         self._peek_enabled = True
-        b = self.selected_block()
-        self.sel_node_id = b.node_id if b else None
-        self.render_all()
-        self._scroll_to_selection()
+        if new_sel != self.sel:
+            self.sel = new_sel
+            b = self.selected_block()
+            self.sel_node_id = b.node_id if b else None
+            self.query_one("#blocks-lake", LakeWallWidget).set_selection(self.sel, None)
+            self._render_inspector(th)
+            self._scroll_to_selection()
+        if self.is_mounted:
+            self._place_peek()
 
     def _scroll_to_selection(self) -> None:
         try:
@@ -2391,7 +2534,13 @@ class BlocksScreen(Screen[None]):
             rows = 3 * len(self.courses)
             top = max(0, lh - rows)
             y = top + self.sel[0] * 3
-            pane.scroll_to(y=max(0, y - lh // 2), animate=False)
+            target_y = max(0, y - lh // 2)
+            if int(pane.scroll_y) != target_y:
+                self._suppress_scroll_peek = True
+                try:
+                    pane.scroll_to(y=target_y, animate=False)
+                finally:
+                    self._suppress_scroll_peek = False
         except Exception:
             pass
 
@@ -2402,7 +2551,19 @@ class BlocksScreen(Screen[None]):
             self.grabbed = self.selected_block()
             if self.grabbed is not None and not self.wells:
                 self.tui.status_message = "No live agent windows to drop into — [m] Models refreshes them"
-        self.render_all()
+        if not self.is_mounted:
+            return
+        th = get_theme(self.theme_name)
+        self.query_one("#blocks-lake", LakeWallWidget).set_selection(
+            None if self.grabbed else self.sel,
+            self.grabbed.node_id if self.grabbed else None,
+        )
+        self._ensure_target_visible()
+        self._render_wells(th)
+        self._render_header(th)
+        self._render_inspector(th)
+        self._render_footer(th)
+        self._sync_peek()
 
     def action_target(self, key: str) -> None:
         if any(w.key == key for w in self.wells):
@@ -2410,7 +2571,14 @@ class BlocksScreen(Screen[None]):
             wl = self.target_well()
             if wl is not None:
                 self.tui.selected_agent_id = wl.agent_id
-        self.render_all()
+        if not self.is_mounted:
+            return
+        th = get_theme(self.theme_name)
+        self._ensure_target_visible()
+        self._render_wells(th)
+        if self.grabbed is not None:
+            self._render_header(th)
+            self._render_inspector(th)
 
     def action_enter(self) -> None:
         if self.grabbed is not None:
@@ -2482,7 +2650,8 @@ class BlocksScreen(Screen[None]):
 
     def action_cycle_suggested(self) -> None:
         self.suggest_offset += 1
-        self.render_all()
+        if self.is_mounted:
+            self._render_wells(get_theme(self.theme_name))
 
     def action_click_suggested(self, node_id: str) -> None:
         self.sel_node_id = node_id
@@ -2497,8 +2666,14 @@ class BlocksScreen(Screen[None]):
         self.kind_filter = None if self.kind_filter == kind else kind
         self.sel_node_id = None
         self.sel = (0, 0)
-        self.reload()
-        self.render_all()
+        self._apply_sort_filter()
+        if self.is_mounted:
+            th = get_theme(self.theme_name)
+            self._render_lake(th, relayout=True)
+            self._render_header(th)
+            self._render_inspector(th)
+            self._render_footer(th)
+            self._sync_peek()
 
     def action_cycle_sort(self) -> None:
         from context_palace.blocks import BLOCK_SORT_LABELS, BLOCK_SORT_MODES
@@ -2508,8 +2683,14 @@ class BlocksScreen(Screen[None]):
         self.sel_node_id = None
         self.sel = (0, 0)
         self.tui.status_message = f"Blocks sorted by: {BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)}"
-        self.reload()
-        self.render_all()
+        self._apply_sort_filter()
+        if self.is_mounted:
+            th = get_theme(self.theme_name)
+            self._render_lake(th, relayout=True)
+            self._render_header(th)
+            self._render_inspector(th)
+            self._render_footer(th)
+            self._sync_peek()
 
     def action_set_sort(self, mode: str) -> None:
         from context_palace.blocks import BLOCK_SORT_LABELS, BLOCK_SORT_MODES
@@ -2519,8 +2700,14 @@ class BlocksScreen(Screen[None]):
         self.sel_node_id = None
         self.sel = (0, 0)
         self.tui.status_message = f"Blocks sorted by: {BLOCK_SORT_LABELS.get(self.sort_by, self.sort_by)}"
-        self.reload()
-        self.render_all()
+        self._apply_sort_filter()
+        if self.is_mounted:
+            th = get_theme(self.theme_name)
+            self._render_lake(th, relayout=True)
+            self._render_header(th)
+            self._render_inspector(th)
+            self._render_footer(th)
+            self._sync_peek()
 
     def action_models(self) -> None:
         try:
@@ -2648,24 +2835,64 @@ class BlocksScreen(Screen[None]):
         if agent_id is None:
             well = self.target_well()
             if well is None:
-                self.tui.status_message = "Pick a target window first (1-9 / arrows)"
+                msg = "Pick a target window first (1-9 / arrows)"
+                self.tui.status_message = msg
+                self.app.notify(msg, severity="warning", timeout=4)
                 self.render_all()
                 return
             agent_id = well.agent_id
         try:
-            res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": agent_id})
-            self._xray_cache.invalidate(agent_id)
             if op == "compact_window":
-                self.sel_node_id = None
-                msg = (f"Fused {res['fused_count']} blocks -> {res['capsule']} "
-                       f"(~{res['tokens_before']} -> ~{res['tokens_after']} tok) [Z] undo")
-                self._show_banner(res, agent_id)
+                if hasattr(self.tui.lake, "get_agent_session") and self.tui.lake.get_agent_session(agent_id) is None:
+                    raise KeyError(f"Agent window {agent_id!r} not found.")
+                res = self.tui.execute_key_action(
+                    "compact", {"agent_id": agent_id, "query": "context compaction", "dispatch": True}
+                )
+                self._xray_cache.invalidate(agent_id)
+                clause = _compact_dispatch_clause(res)
+                dispatched = bool(isinstance(res.get("dispatch"), dict) and res["dispatch"].get("dispatched"))
+                if int(res.get("fused_count") or 0) >= 2:
+                    self.sel_node_id = None
+                    base = (
+                        f"Fused {res['fused_count']} blocks -> {res['capsule']} "
+                        f"(~{res['tokens_before']} -> ~{res['tokens_after']} tok)"
+                    )
+                    if clause is None:
+                        msg = f"{base} [Z] undo"
+                    elif dispatched:
+                        msg = f"{clause} · {base} [Z] undo"
+                        self.tui.status_message = f"{clause} · {base}"
+                    else:
+                        msg = f"{base}; capsule queued, {clause} [Z] undo"
+                        self.tui.status_message = (
+                            f"Queued compact capsule (fused {res['fused_count']} blocks); {clause}"
+                        )
+                    self._show_banner(res, agent_id)
+                    self.app.notify(msg, timeout=6)
+                else:
+                    cap = res.get("capsule")
+                    tok = int(cap.get("capsule_tokens", 0)) if isinstance(cap, dict) else 0
+                    if clause is None:
+                        msg = f"Queued compact capsule for {agent_id} ({tok:,} tok; <2 unpinned blocks to fuse)"
+                    elif dispatched:
+                        msg = f"Queued compact capsule · {clause} for {agent_id} ({tok:,} tok)"
+                    else:
+                        msg = f"Queued compact capsule for {agent_id} ({tok:,} tok); {clause}"
+                    self.tui.status_message = msg
+                    self.app.notify(msg, timeout=6)
+                    self.reload()
+                    self.render_all()
+                    return
             else:
+                res = self.tui.execute_key_action("dnd", {"op": op, "agent_id": agent_id})
+                self._xray_cache.invalidate(agent_id)
                 self._hide_banner()
                 msg = f"Undid compaction in {agent_id}: ~{res['tokens_before']} -> ~{res['tokens_after']} tok"
-            self.notify(msg, timeout=6)
+                self.app.notify(msg, timeout=6)
         except Exception as exc:
-            self.tui.status_message = f"Compaction: {exc}"
+            err_msg = f"Compaction: {exc}"
+            self.tui.status_message = err_msg
+            self.app.notify(err_msg, severity="warning", timeout=6)
         self.reload()
         self.render_all()
 
@@ -2676,15 +2903,30 @@ class BlocksScreen(Screen[None]):
         self.kind_filter = order[(order.index(self.kind_filter) + 1) % len(order)]
         self.sel_node_id = None
         self.sel = (0, 0)
-        self.reload()
-        self.render_all()
+        self._apply_sort_filter()
+        if self.is_mounted:
+            th = get_theme(self.theme_name)
+            self._render_lake(th, relayout=True)
+            self._render_header(th)
+            self._render_inspector(th)
+            self._render_footer(th)
+            self._sync_peek()
 
     def action_toggle_theme(self) -> None:
         try:
             self.tui.execute_key_action("k", {})
         except Exception:
             self.tui.theme_mode = "light" if self.theme_name == "dark" else "dark"
-        self.render_all()
+        if not self.is_mounted:
+            return
+        th = get_theme(self.theme_name)
+        self._sync_theme()
+        self._render_lake(th, relayout=False)
+        self._render_wells(th)
+        self._render_header(th)
+        self._render_inspector(th)
+        self._render_footer(th)
+        self._place_peek()
 
     def action_back(self) -> None:
         if self.grabbed is None and self.query_one(PeekCard).display:
@@ -2693,7 +2935,14 @@ class BlocksScreen(Screen[None]):
             return
         if self.grabbed is not None:
             self.grabbed = None
-            self.render_all()
+            if self.is_mounted:
+                th = get_theme(self.theme_name)
+                self.query_one("#blocks-lake", LakeWallWidget).set_selection(self.sel, None)
+                self._render_wells(th)
+                self._render_header(th)
+                self._render_inspector(th)
+                self._render_footer(th)
+                self._sync_peek()
             return
         self.action_close()
 
@@ -4462,7 +4711,7 @@ class ContextPalaceApp(App[None]):
                 self.tui.execute_key_action("s", {"op": "upsert", **pl})
                 self._run(
                     "compact",
-                    {"agent_id": pl["agent_id"], "query": "context compaction"},
+                    {"agent_id": pl["agent_id"], "query": "context compaction", "dispatch": True},
                     lambda r: _format_compact_audit_lines(pl["agent_id"], r),
                 )
             elif op == "delete":
@@ -4482,7 +4731,7 @@ class ContextPalaceApp(App[None]):
         self.tui.selected_agent_id = agent_id
         self._run(
             "compact",
-            {"agent_id": agent_id, "query": "compaction"},
+            {"agent_id": agent_id, "query": "compaction", "dispatch": True},
             lambda r: _format_compact_audit_lines(agent_id, r),
         )
 
