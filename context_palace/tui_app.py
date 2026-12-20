@@ -2057,6 +2057,8 @@ class BlocksScreen(Screen[None]):
         Binding("tab", "cycle_window(1)", "Next window", show=False),
         Binding("shift+tab", "cycle_window(-1)", "Prev window", show=False),
         Binding("w", "open_windows", "All windows", show=False),
+        Binding("S", "open_screensaver", "Screensaver", show=False),
+        Binding("ctrl+j", "open_screensaver", "Screensaver", show=False),
         *[Binding(str(n), f"target('{n}')", show=False) for n in range(1, 10)],
     ]
 
@@ -2538,6 +2540,13 @@ class BlocksScreen(Screen[None]):
         self._hide_peek()
         self._hide_tip()
         self.app.push_screen(WindowsOverviewScreen(self.tui, self), lambda _: self.render_all())
+
+    def action_open_screensaver(self) -> None:
+        if self.query_one(ContextMenu).is_open:
+            return
+        self._hide_peek()
+        self._hide_tip()
+        self.app.action_open_screensaver()
 
     # ------------------------------------------------------------------ render
     def _render_lake(self, th: Any, relayout: bool = True) -> None:
@@ -4667,6 +4676,7 @@ class ContextPalaceApp(App[None]):
         theme_mode: Optional[str] = None,
         idle_screensaver_seconds: float = 0.0,
         screensaver_color_mode: str = "auto",
+        initial_screen: str = "palace",
     ) -> None:
         super().__init__()
         self.tui = tui
@@ -4678,6 +4688,7 @@ class ContextPalaceApp(App[None]):
         self.refresh_seconds = self.REFRESH_SECONDS if refresh_seconds is None else refresh_seconds
         self.idle_screensaver_seconds: float = max(0.0, float(idle_screensaver_seconds or 0.0))
         self.screensaver_color_mode: str = screensaver_color_mode
+        self.initial_screen: str = "blocks" if initial_screen == "blocks" else "palace"
         self._last_activity_ts: float = time_monotonic()
         self._screensaver_active: bool = False
         self.last_data: Any = None
@@ -4716,7 +4727,10 @@ class ContextPalaceApp(App[None]):
             st.auto_links = False
         self._apply_breakpoint(self.size.width)
         self.set_focus(None)
-        self.refresh_panes()
+        if self.initial_screen == "blocks":
+            self.call_after_refresh(self.action_open_blocks)
+        else:
+            self.refresh_panes()
         if self.refresh_seconds and self.refresh_seconds > 0:
             self._schedule_background_sync(explicit=False)
             self.set_interval(self.refresh_seconds, self._on_periodic_refresh)
@@ -5647,6 +5661,7 @@ def run_textual_tui(
     theme_mode: Optional[str] = None,
     idle_screensaver_seconds: float = 0.0,
     screensaver_color_mode: str = "auto",
+    initial_screen: str = "blocks",
 ) -> None:
     ContextPalaceApp(
         tui,
@@ -5654,4 +5669,5 @@ def run_textual_tui(
         theme_mode=theme_mode,
         idle_screensaver_seconds=idle_screensaver_seconds,
         screensaver_color_mode=screensaver_color_mode,
+        initial_screen=initial_screen,
     ).run()
