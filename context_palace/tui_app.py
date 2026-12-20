@@ -18,14 +18,18 @@ from time import monotonic as time_monotonic
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rich.console import Group
+from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
+from textual._context import active_app
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.css.query import NoMatches
+from textual.strip import Strip
+from textual.visual import RichVisual
 from textual.widgets import Button, Input, Label, Static
 
 from context_palace.blocks_commands import BlocksCommands
@@ -45,6 +49,7 @@ from context_palace.tui_view import (
     DARK_INK,
     DARK_INK_16,
     DARK_INK_45,
+    DashboardData,
     INK,
     INK_16,
     INK_45,
@@ -4557,6 +4562,75 @@ class ContextPalaceApp(App[None]):
         grid.set_class(width < STACK_BELOW_COLUMNS, "stacked")
 
     # -------------------------------------------------------------- live data
+    _ALL_PANES: Tuple[str, ...] = ("header", "windows", "lake", "graph", "audit", "statusbar")
+
+    class _CachedRichVisual(RichVisual):
+        """Cache Rich line-strip rendering across Textual's get_height() and render_strips()."""
+
+        def __init__(self, widget: Static, renderable: Any) -> None:
+            super().__init__(widget, renderable)
+            self._cached_width: Optional[int] = None
+            self._cached_style: Any = None
+            self._cached_strips: Optional[List[Strip]] = None
+
+        def _build_strips(self, width: int, rich_style: Any) -> List[Strip]:
+            if (
+                self._cached_strips is not None
+                and self._cached_width == width
+                and self._cached_style == rich_style
+            ):
+                return self._cached_strips
+            app = active_app.get()
+            console = app.console
+            opts = app.console_options.update(highlight=False, width=width, height=None)
+            post = self._widget.post_render(self._renderable, rich_style)
+            segments = console.render(post, opts.update_width(width))
+            strips = [
+                Strip(line)
+                for line in Segment.split_and_crop_lines(
+                    segments, width, include_new_lines=False, pad=False
+                )
+            ]
+            self._cached_width = width
+            self._cached_style = rich_style
+            self._cached_strips = strips
+            return strips
+
+        def get_height(self, rules: Any, width: int) -> int:
+            vstyle = getattr(self._widget, "visual_style", None)
+            rich_style = vstyle.rich_style if vstyle is not None else self._widget.rich_style
+            return len(self._build_strips(width, rich_style))
+
+        def render_strips(
+            self, width: int, height: Optional[int], style: Any, options: Any
+        ) -> List[Strip]:
+            strips = self._build_strips(width, style.rich_style)
+            return strips[:height] if height is not None else strips
+
+    def _apply_dashboard_data(self, data: DashboardData, panes: Optional[Sequence[str]] = None) -> None:
+        target_panes = self._ALL_PANES if panes is None else tuple(panes)
+        for widget_id in target_panes:
+            if widget_id == "header":
+                renderable: Any = build_header(data)
+            elif widget_id == "windows":
+                renderable = build_windows_pane(data)
+            elif widget_id == "lake":
+                renderable = build_lake_pane(data)
+            elif widget_id == "graph":
+                renderable = build_graph_pane(data, max_roots=12)
+            elif widget_id == "audit":
+                renderable = build_audit_pane(data)
+            elif widget_id == "statusbar":
+                renderable = build_status_bar(data, width=self.size.width)
+            else:
+                continue
+            self.pane_renderables[widget_id] = renderable
+            try:
+                widget = self.query_one(f"#{widget_id}", Static)
+                widget.update(self._CachedRichVisual(widget, renderable))
+            except NoMatches:  # the Blocks screen (or a modal) is on top; it renders itself
+                pass
+
     def refresh_panes(self) -> None:
         self._sync_theme_class()
         data = self.tui.collect_dashboard_data(
@@ -4565,19 +4639,7 @@ class ContextPalaceApp(App[None]):
             size=(self.size.width, self.size.height),
         )
         self.last_data = data
-        self.pane_renderables = {
-            "header": build_header(data),
-            "windows": build_windows_pane(data),
-            "lake": build_lake_pane(data),
-            "graph": build_graph_pane(data, max_roots=40),
-            "audit": build_audit_pane(data),
-            "statusbar": build_status_bar(data, width=self.size.width),
-        }
-        for widget_id, renderable in self.pane_renderables.items():
-            try:
-                self.query_one(f"#{widget_id}", Static).update(renderable)
-            except NoMatches:  # the Blocks screen (or a modal) is on top; it renders itself
-                return
+        self._apply_dashboard_data(data)
 
     # ---------------------------------------------------------------- actions
     def _run(self, key: str, payload: Dict[str, Any], summarize: Callable[[Dict[str, Any]], List[str]]) -> None:
@@ -4721,21 +4783,34 @@ class ContextPalaceApp(App[None]):
         )
         self.refresh_panes()
 
+    def _apply_sort_order(self, order: Optional[str] = None) -> None:
+        payload: Dict[str, Any] = {"order": order} if order is not None else {}
+        fallback = order if order is not None else "pinned_recent"
+        try:
+            result = self.tui.execute_key_action("o", payload)
+            new_order = result.get("graph_sort_order", fallback)
+            lines = [f"palace$ order → {new_order}"]
+        except Exception as exc:
+            self.tui.status_message = f"Error: {exc}"
+            self.tui.last_output = [f"palace$ o … failed: {exc}"]
+            self.refresh_panes()
+            return
+        self.tui.last_output = lines
+        if self.last_data is not None:
+            self.last_data.graph_sort_order = self.tui.graph_sort_order
+            self.last_data.status_message = self.tui.status_message
+            self.last_data.last_output = list(self.tui.last_output)
+            self._apply_dashboard_data(self.last_data, panes=("graph", "audit"))
+        else:
+            self.refresh_panes()
+
     def action_set_sort_order(self, order: str) -> None:
         """Set the GRAPH viewing order ('pinned_recent', 'recent', 'session', 'category', 'color')."""
-        self._run(
-            "o",
-            {"order": order},
-            lambda r: [f"palace$ order → {r.get('sort_order', order)}"],
-        )
+        self._apply_sort_order(order)
 
     def action_cycle_sort_order(self) -> None:
         """Cycle the GRAPH viewing order."""
-        self._run(
-            "o",
-            {},
-            lambda r: [f"palace$ order → {r.get('sort_order', 'pinned_recent')}"],
-        )
+        self._apply_sort_order(None)
 
     def action_nl_edit_node(self, node_id_or_name: str) -> None:
         """Target a node for natural-language terminal agent editing in the bottom bar."""
@@ -4752,11 +4827,24 @@ class ContextPalaceApp(App[None]):
             pass
 
     def action_toggle_theme(self) -> None:
-        self._run(
-            "k",
-            {},
-            lambda r: [f"palace$ k → {r.get('theme_mode', 'dark').upper()} mode"],
-        )
+        try:
+            result = self.tui.execute_key_action("k", {})
+            lines = [f"palace$ k → {result.get('theme_mode', 'dark').upper()} mode"]
+        except Exception as exc:
+            self.tui.status_message = f"Error: {exc}"
+            self.tui.last_output = [f"palace$ k … failed: {exc}"]
+            self.refresh_panes()
+            return
+        self.tui.last_output = lines
+        if self.last_data is not None:
+            self.last_data.theme_mode = self.tui.theme_mode
+            self.last_data.status_message = self.tui.status_message
+            self.last_data.last_output = list(self.tui.last_output)
+            self.last_data.size = (self.size.width, self.size.height)
+            self._sync_theme_class()
+            self._apply_dashboard_data(self.last_data)
+        else:
+            self.refresh_panes()
 
     def action_clear_filter(self) -> None:
         self.search_query = ""
