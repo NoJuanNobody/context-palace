@@ -425,8 +425,33 @@ def build_status_bar(data: DashboardData, width: Optional[int] = None) -> Table:
 # ---------------------------------------------------------------------------
 # WINDOWS
 # ---------------------------------------------------------------------------
-def build_windows_pane(data: DashboardData) -> Group:
+def _cap_sessions(
+    sessions: Sequence[Any],
+    selected_agent_id: Optional[str],
+    max_sessions: int,
+) -> Tuple[List[Any], int]:
+    """Return at most ``max_sessions`` sessions, keeping ``selected_agent_id`` visible."""
+    all_sessions = list(sessions)
+    if max_sessions <= 0:
+        return [], len(all_sessions)
+    if len(all_sessions) <= max_sessions:
+        return all_sessions, 0
+    shown = all_sessions[:max_sessions]
+    if selected_agent_id and not any(
+        getattr(s, "agent_id", None) == selected_agent_id for s in shown
+    ):
+        sel_sess = next(
+            (s for s in all_sessions[max_sessions:] if getattr(s, "agent_id", None) == selected_agent_id),
+            None,
+        )
+        if sel_sess is not None:
+            shown = all_sessions[: max_sessions - 1] + [sel_sess]
+    return shown, len(all_sessions) - len(shown)
+
+
+def build_windows_pane(data: DashboardData, max_sessions: int = 20) -> Group:
     from context_palace.summarizer import get_session_topic_summary
+    from context_palace.window_identity import describe_window
 
     th = get_theme(data.theme_mode)
     table = Table(
@@ -449,6 +474,7 @@ def build_windows_pane(data: DashboardData) -> Group:
     table.add_column("BUDGET", justify="right", no_wrap=True)
     table.add_column("STATUS", justify="left", no_wrap=True, min_width=13)
 
+    shown_sessions, hidden = _cap_sessions(data.sessions, data.selected_agent_id, max_sessions)
     if not data.sessions:
         table.add_row(
             Text("(no agents registered)", style=_click(th.s_45, "manage_agent", "")),
@@ -459,9 +485,8 @@ def build_windows_pane(data: DashboardData) -> Group:
             "0",
             Text("IDLE", style=th.s_45),
         )
-    from context_palace.window_identity import describe_window
 
-    for sess in data.sessions:
+    for sess in shown_sessions:
         aid = sess.agent_id
         desc = describe_window(sess)
         topic_3_5w, _ = get_session_topic_summary(sess)
@@ -527,13 +552,19 @@ def build_windows_pane(data: DashboardData) -> Group:
     note.append("[⇄ Drag & Drop Studio]", style=_click(th.s_strong, "open_drag_drop_studio"))
     note.append(" · ", style=th.s_45)
     note.append("COMPACT NOW", style=_click(th.s_strong, "pin_inject"))
+    if hidden > 0:
+        more_note = Text(
+            f"+{hidden} more live windows · open [b] Blocks → [w] All Windows",
+            style=_click(th.s_60, "hotkey", "b"),
+        )
+        return Group(pane_heading("Windows", hint, theme=th, label_action="models"), table, more_note, Text(""), note)
     return Group(pane_heading("Windows", hint, theme=th, label_action="models"), table, Text(""), note)
 
 
 # ---------------------------------------------------------------------------
 # LAKE
 # ---------------------------------------------------------------------------
-def build_lake_pane(data: DashboardData) -> Group:
+def build_lake_pane(data: DashboardData, max_sessions: int = 12) -> Group:
     import os
     from context_palace.summarizer import get_session_topic_summary, summarize_concept
 
@@ -630,9 +661,10 @@ def build_lake_pane(data: DashboardData) -> Group:
     wm.add_column("WATERMARK", no_wrap=True)
     wm.add_column("OFFSET", justify="right", no_wrap=True)
     wm.add_column("CAPSULE BUDGET", justify="right", no_wrap=True)
+    shown_sessions, hidden = _cap_sessions(data.sessions, data.selected_agent_id, max_sessions)
     if not data.sessions:
         wm.add_row(Text("(none)", style=th.s_45), "-", "-", "-")
-    for sess in data.sessions:
+    for sess in shown_sessions:
         aid = sess.agent_id
         s_topic, _ = get_session_topic_summary(sess)
         sess_cell = Group(
@@ -644,6 +676,13 @@ def build_lake_pane(data: DashboardData) -> Group:
             Text(f"turn {sess.last_processed_turn}", style=_click(th.s_ink, "manage_agent", aid)),
             Text(f"{sess.last_byte_offset:,}", style=_click(th.s_ink, "manage_agent", aid)),
             Text(f"{sess.adaptive_capsule_budget():,} tok", style=_click(th.s_ink, "compact_agent", aid)),
+        )
+    if hidden > 0:
+        wm.add_row(
+            Text(f"+{hidden} more sessions", style=th.s_45),
+            Text("…", style=th.s_45),
+            Text("…", style=th.s_45),
+            Text("…", style=th.s_45),
         )
 
     prov = Text("provenance  ", style=th.s_label)
