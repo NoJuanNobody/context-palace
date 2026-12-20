@@ -233,6 +233,22 @@ class _WellsStatic(Static):
         return self._cached_text if self._cached_text is not None else super().content
 
 
+class _LazyRichRenderable:
+    """Lazy proxy for a Rich renderable, built only when inspected or re-rendered."""
+
+    def __init__(self, factory: Callable[[], Any]) -> None:
+        self._factory = factory
+        self._resolved: Any = None
+
+    def resolve(self) -> Any:
+        if self._resolved is None:
+            self._resolved = self._factory()
+        return self._resolved
+
+    def __rich__(self) -> Any:
+        return self.resolve()
+
+
 class _CachedRichVisual(RichVisual):
     """Cache Rich line-strip rendering across Textual's get_height() and render_strips()."""
 
@@ -243,12 +259,23 @@ class _CachedRichVisual(RichVisual):
         *,
         cached_strips: Optional[List[Strip]] = None,
         cached_width: Optional[int] = None,
+        renderable_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         super().__init__(widget, renderable)
         self._cached_width: Optional[int] = cached_width
         self._cached_style: Any = None
         self._cached_strips: Optional[List[Strip]] = cached_strips
         self._precolored: bool = cached_strips is not None
+        self._renderable_factory: Optional[Callable[[], Any]] = renderable_factory
+
+    def _get_renderable(self) -> Any:
+        if isinstance(self._renderable, _LazyRichRenderable):
+            self._renderable = self._renderable.resolve()
+            self._renderable_factory = None
+        elif self._renderable_factory is not None:
+            self._renderable = self._renderable_factory()
+            self._renderable_factory = None
+        return self._renderable
 
     def _build_strips(self, width: int, rich_style: Any) -> List[Strip]:
         if self._cached_strips is not None and self._cached_width == width:
@@ -257,7 +284,7 @@ class _CachedRichVisual(RichVisual):
         app = active_app.get()
         console = app.console
         opts = app.console_options.update(highlight=False, width=width, height=None)
-        post = self._widget.post_render(self._renderable, rich_style)
+        post = self._widget.post_render(self._get_renderable(), rich_style)
         segments = console.render(post, opts.update_width(width))
         strips = [
             Strip(line)
@@ -274,16 +301,23 @@ class _CachedRichVisual(RichVisual):
     def get_height(self, rules: Any, width: int) -> int:
         vstyle = getattr(self._widget, "visual_style", None)
         rich_style = vstyle.rich_style if vstyle is not None else self._widget.rich_style
-        return len(self._build_strips(width, rich_style))
+        strips = self._build_strips(width, rich_style)
+        if self._precolored:
+            self._cached_style = rich_style
+            self._precolored = False
+        return len(strips)
 
     def render_strips(
         self, width: int, height: Optional[int], style: Any, options: Any
     ) -> List[Strip]:
         strips = self._build_strips(width, style.rich_style)
+        if self._precolored:
+            self._cached_style = style.rich_style
+            self._precolored = False
         return strips[:height] if height is not None else strips
 
     def __rich__(self) -> Any:
-        return self._renderable
+        return self._get_renderable()
 
 
 Field = Tuple[str, str, str]  # (key, label, default)
@@ -4643,6 +4677,7 @@ class ContextPalaceApp(App[None]):
         self._theme_pane_cache: Dict[Tuple[Any, ...], Tuple[Any, _CachedRichVisual]] = {}
         self._sync_lock = threading.Lock()
         self._sync_in_flight: bool = False
+        self._sync_explicit_pending: bool = False
         self._sync_closed: bool = False
         self._sync_executor: Optional[ThreadPoolExecutor] = None
 
@@ -4681,6 +4716,7 @@ class ContextPalaceApp(App[None]):
     def on_unmount(self) -> None:
         with self._sync_lock:
             self._sync_closed = True
+            self._sync_explicit_pending = False
             executor = self._sync_executor
             self._sync_executor = None
         if executor is not None:
@@ -4695,7 +4731,11 @@ class ContextPalaceApp(App[None]):
 
     def _schedule_background_sync(self, explicit: bool = False) -> bool:
         with self._sync_lock:
-            if self._sync_closed or self._sync_in_flight:
+            if self._sync_closed:
+                return False
+            if explicit:
+                self._sync_explicit_pending = True
+            if self._sync_in_flight:
                 return False
             if self._sync_executor is None:
                 self._sync_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cp-sync")
@@ -4727,6 +4767,7 @@ class ContextPalaceApp(App[None]):
             if closed or not self.is_running:
                 with self._sync_lock:
                     self._sync_in_flight = False
+                    self._sync_explicit_pending = False
                 return
             try:
                 self.call_from_thread(
@@ -4739,12 +4780,14 @@ class ContextPalaceApp(App[None]):
             except Exception:
                 with self._sync_lock:
                     self._sync_in_flight = False
+                    self._sync_explicit_pending = False
 
         try:
             executor.submit(_worker)
         except Exception:
             with self._sync_lock:
                 self._sync_in_flight = False
+                self._sync_explicit_pending = False
             return False
         return True
 
@@ -4757,12 +4800,14 @@ class ContextPalaceApp(App[None]):
     ) -> None:
         with self._sync_lock:
             self._sync_in_flight = False
+            eff_explicit = explicit or self._sync_explicit_pending
+            self._sync_explicit_pending = False
             closed = self._sync_closed
         if closed or not self.is_running:
             return
 
         if err is not None:
-            if explicit:
+            if eff_explicit:
                 self.tui.status_message = f"Error: {err}"
                 self.tui.last_output = [f"palace$ m … failed: {err}"]
         else:
@@ -4772,14 +4817,14 @@ class ContextPalaceApp(App[None]):
                 )
             else:
                 sessions = list(discovered or ())
-            if explicit:
+            if eff_explicit:
                 self.tui.status_message = f"Synced {len(sessions)} agent model windows"
                 self.tui.last_output = [
                     "palace$ m",
                     f"  {len(sessions)} agent model windows refreshed",
                 ]
 
-        if err is None or explicit:
+        if err is None or eff_explicit:
             if isinstance(self.screen, BlocksScreen):
                 if self.screen.grabbed is None and not self.screen._mouse_dragging:
                     self.screen.reload()
@@ -4853,6 +4898,26 @@ class ContextPalaceApp(App[None]):
     _ALL_PANES: Tuple[str, ...] = ("header", "windows", "lake", "graph", "audit", "statusbar")
     _CachedRichVisual = _CachedRichVisual
 
+    @staticmethod
+    def _build_pane_renderable(
+        widget_id: str,
+        data: DashboardData,
+        width: int,
+    ) -> Any:
+        if widget_id == "header":
+            return build_header(data)
+        if widget_id == "windows":
+            return build_windows_pane(data)
+        if widget_id == "lake":
+            return build_lake_pane(data)
+        if widget_id == "graph":
+            return build_graph_pane(data, max_roots=12)
+        if widget_id == "audit":
+            return build_audit_pane(data)
+        if widget_id == "statusbar":
+            return build_status_bar(data, width=width)
+        return None
+
     def _apply_dashboard_data(
         self,
         data: DashboardData,
@@ -4860,6 +4925,8 @@ class ContextPalaceApp(App[None]):
         *,
         layout: bool = True,
     ) -> None:
+        from dataclasses import replace as dc_replace
+
         target_panes = self._ALL_PANES if panes is None else tuple(panes)
         data_id = id(data)
         if getattr(self, "_theme_pane_data_id", None) != data_id:
@@ -4886,36 +4953,38 @@ class ContextPalaceApp(App[None]):
                 other_key = (widget_id, other_mode, sort_part, w_sz, h_sz)
                 other_entry = self._theme_pane_cache.get(other_key)
                 if other_entry is not None:
-                    other_renderable, other_visual = other_entry
+                    _, other_visual = other_entry
                     if other_visual._cached_strips is not None and other_visual._cached_width is not None:
                         try:
                             widget = self.query_one(f"#{widget_id}", Static)
                             recolored = _recolor_strips(other_visual._cached_strips, theme_mode == "light")
+                            snap_data = dc_replace(
+                                data, theme_mode=theme_mode, graph_sort_order=sort_order
+                            )
+
+                            def _make_renderable(
+                                wid: str = widget_id,
+                                d: DashboardData = snap_data,
+                                width: int = w_sz,
+                            ) -> Any:
+                                return self._build_pane_renderable(wid, d, width)
+
+                            proxy = _LazyRichRenderable(_make_renderable)
                             visual = self._CachedRichVisual(
                                 widget,
-                                other_renderable,
+                                proxy,
                                 cached_strips=recolored,
                                 cached_width=other_visual._cached_width,
+                                renderable_factory=_make_renderable,
                             )
-                            self.pane_renderables[widget_id] = other_renderable
-                            self._theme_pane_cache[cache_key] = (other_renderable, visual)
+                            self.pane_renderables[widget_id] = proxy
+                            self._theme_pane_cache[cache_key] = (proxy, visual)
                             widget.update(visual, layout=layout)
                             continue
                         except NoMatches:
                             pass
-            if widget_id == "header":
-                renderable = build_header(data)
-            elif widget_id == "windows":
-                renderable = build_windows_pane(data, max_sessions=8)
-            elif widget_id == "lake":
-                renderable = build_lake_pane(data, max_sessions=6)
-            elif widget_id == "graph":
-                renderable = build_graph_pane(data, max_roots=9)
-            elif widget_id == "audit":
-                renderable = build_audit_pane(data)
-            elif widget_id == "statusbar":
-                renderable = build_status_bar(data, width=w_sz)
-            else:
+            renderable = self._build_pane_renderable(widget_id, data, w_sz)
+            if renderable is None:
                 continue
             self.pane_renderables[widget_id] = renderable
             try:
