@@ -1815,6 +1815,10 @@ class BlocksScreen(Screen[None]):
         self._suggest_cache_key: Optional[Tuple[Any, ...]] = None
         self._suggest_ranked: List[Any] = []
         self._block_meta: Dict[str, Dict[str, Any]] = {}
+        self._mount_render_pending: bool = False
+        self._resize_render_pending: bool = False
+        self._last_rendered_size: Optional[Tuple[int, int, Tuple[int, int], Tuple[int, int]]] = None
+        self._rendered_since_reload: bool = False
         self.courses: List[List[Any]] = []
         self.wells: List[Any] = []
         self.sel: Tuple[int, int] = (0, 0)
@@ -1871,12 +1875,35 @@ class BlocksScreen(Screen[None]):
         )
         self.reload()
         self.call_after_refresh(self._request_strata)  # is_mounted is still False inside on_mount
-        self.call_after_refresh(self.render_all)
+        if not self._mount_render_pending:
+            self._mount_render_pending = True
+            self.call_after_refresh(self._run_scheduled_mount_render)
         if self.refresh_seconds and self.refresh_seconds > 0:
             self.set_interval(self.refresh_seconds, self._tick)
 
+    def _render_dims(self) -> Tuple[int, int, Tuple[int, int], Tuple[int, int]]:
+        try:
+            return (int(self.size.width), int(self.size.height), self._lake_size(), self._win_size())
+        except Exception:
+            return (0, 0, (0, 0), (0, 0))
+
+    def _run_scheduled_mount_render(self) -> None:
+        self._mount_render_pending = False
+        self.render_all()
+
+    def _run_scheduled_resize_render(self) -> None:
+        self._resize_render_pending = False
+        if not self.is_mounted:
+            return
+        if self._rendered_since_reload and self._render_dims() == self._last_rendered_size:
+            return
+        self.render_all()
+
     def on_resize(self, event: Any) -> None:
-        self.call_after_refresh(self.render_all)
+        if self._mount_render_pending or self._resize_render_pending:
+            return
+        self._resize_render_pending = True
+        self.call_after_refresh(self._run_scheduled_resize_render)
 
     def _tick(self) -> None:
         if self.grabbed is None and not self._mouse_dragging:
@@ -1934,7 +1961,8 @@ class BlocksScreen(Screen[None]):
             else self._all_blocks
         )
         self._recompute_block_caches()
-        self._block_meta = self._collect_block_meta(lake)
+        self._block_meta = {}
+        self._rendered_since_reload = False
         self.wells = build_wells(self.tui._fetch_agent_sessions())
         keys = {w.key for w in self.wells}
         if self.target_key not in keys:
@@ -2031,6 +2059,55 @@ class BlocksScreen(Screen[None]):
             ),
             _done,
         )
+
+    def _get_block_meta(self, node_id: str) -> Dict[str, Any]:
+        if not node_id:
+            return {}
+        cached = self._block_meta.get(node_id)
+        if cached is not None:
+            return cached
+        from contextlib import nullcontext
+
+        entry: Dict[str, Any] = {}
+        lake = getattr(self.tui, "lake", None)
+        conn = getattr(lake, "_conn", None) if lake is not None else None
+        if conn is not None:
+            lock = getattr(lake, "_lock", None)
+            try:
+                with (lock if lock is not None else nullcontext()):
+                    row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS rev_cnt,
+                               COUNT(DISTINCT source_agent_id) AS agent_cnt,
+                               COUNT(DISTINCT turn_id) AS turn_cnt,
+                               MAX(valid_from) AS latest_ts
+                        FROM belief_revisions
+                        WHERE node_id = ?
+                        """,
+                        (node_id,),
+                    ).fetchone()
+                    if row is not None and int(row["rev_cnt"] or 0) > 0:
+                        prov_row = conn.execute(
+                            """
+                            SELECT provenance_type
+                            FROM belief_revisions
+                            WHERE node_id = ? AND valid_to IS NULL
+                            ORDER BY valid_from DESC, rowid DESC
+                            LIMIT 1
+                            """,
+                            (node_id,),
+                        ).fetchone()
+                        entry = {
+                            "rev_count": int(row["rev_cnt"] or 1),
+                            "agent_count": int(row["agent_cnt"] or 1),
+                            "turn_count": int(row["turn_cnt"] or 1),
+                            "valid_from": float(row["latest_ts"] or 0.0),
+                            "provenance": prov_row["provenance_type"] if prov_row is not None else "agent_turn",
+                        }
+            except Exception:
+                entry = {}
+        self._block_meta[node_id] = entry
+        return entry
 
     def _collect_block_meta(self, lake: Any) -> Dict[str, Dict[str, Any]]:
         meta: Dict[str, Dict[str, Any]] = {}
@@ -2291,6 +2368,8 @@ class BlocksScreen(Screen[None]):
     def render_all(self) -> None:
         if not self.is_mounted:
             return
+        self._rendered_since_reload = True
+        self._last_rendered_size = self._render_dims()
         self._sync_theme()
         th = get_theme(self.theme_name)
         self._render_lake(th, relayout=True)
@@ -2336,7 +2415,7 @@ class BlocksScreen(Screen[None]):
             self._hide_peek()
             return
         self.query_one(PeekCard).show_for(
-            inspector_from_block(b, self._block_meta.get(b.node_id)), anchor, self.theme_name,
+            inspector_from_block(b, self._get_block_meta(b.node_id)), anchor, self.theme_name,
             (self.app.size.width, self.app.size.height),
             origin=(self.styles.padding.left, self.styles.padding.top),
             bounds=pane.region,
@@ -2424,7 +2503,7 @@ class BlocksScreen(Screen[None]):
             return Text("Nothing selected — the lake is empty or filtered out ([f] to change filter).", style=th.s_45)
         gc = KIND_COLORS[self.theme_name][b.kind][4]
         shape, cat_label = get_category_shape(b.category)
-        meta = self._block_meta.get(b.node_id, {})
+        meta = self._get_block_meta(b.node_id)
         l1 = Text()
         l1.append(f"{GLYPH[b.kind]} {b.kind.upper()}", style=Style(color=gc, bold=True))
         l1.append(f"  {b.name}", style=th.s_strong)
