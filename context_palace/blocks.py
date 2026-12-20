@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -193,6 +194,44 @@ def sort_blocks(
     return out
 
 
+_SUMMARY_TLS = threading.local()
+
+
+@functools.lru_cache(maxsize=4096)
+def _cached_summary_tokens(
+    canonical_name: str,
+    category: str,
+    active_len: int,
+    active_hash: int,
+    summary_len: int,
+    summary_hash: int,
+) -> int:
+    pending = getattr(_SUMMARY_TLS, "pending", None)
+    active_val, summary_str = pending if pending is not None else ("", "")
+    sum_info = summarize_concept(canonical_name, active_val, summary_str, category)
+    return estimate_tokens(f"{sum_info['short_topic']} {sum_info['plain_english']}")
+
+
+def _summary_tokens_for(
+    canonical_name: str,
+    category: str,
+    active_val: str,
+    summary_str: str,
+) -> int:
+    _SUMMARY_TLS.pending = (active_val, summary_str)
+    try:
+        return _cached_summary_tokens(
+            canonical_name,
+            category,
+            len(active_val),
+            hash(active_val),
+            len(summary_str),
+            hash(summary_str),
+        )
+    finally:
+        _SUMMARY_TLS.pending = None
+
+
 def build_blocks(
     nodes: Iterable[Any],
     conflicted_node_ids: Optional[Set[str]] = None,
@@ -209,10 +248,13 @@ def build_blocks(
         kind = kind_for(n.category, is_conf)
         if kind_filter and kind != kind_filter:
             continue
+        active_val = str(getattr(n, "active_value", "") or "")
+        summary_str = str(getattr(n, "summary", "") or "")
+        cname = str(getattr(n, "canonical_name", "") or "")
+        cat = str(getattr(n, "category", "") or "")
         text = " ".join(x for x in (n.canonical_name, n.active_value, getattr(n, "summary", "")) if x)
         updated = float(n.updated_at or n.created_at or 0.0)
         hot = bool(n.pinned or is_conf or (now - updated) < HOT_SECONDS)
-        sum_info = summarize_concept(n.canonical_name, n.active_value or "", getattr(n, "summary", "") or "", n.category)
         out.append(
             Block(
                 node_id=n.node_id,
@@ -226,7 +268,7 @@ def build_blocks(
                 hot=hot,
                 value=n.active_value or "",
                 summary=getattr(n, "summary", "") or "",
-                summary_tokens=estimate_tokens(f"{sum_info['short_topic']} {sum_info['plain_english']}"),
+                summary_tokens=_summary_tokens_for(cname, cat, active_val, summary_str),
             )
         )
     return sort_blocks(out, sort_by=sort_by)
