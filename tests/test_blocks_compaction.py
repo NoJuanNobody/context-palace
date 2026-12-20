@@ -181,3 +181,39 @@ def test_u_without_banner_calls_update_action(demo: dict, monkeypatch: pytest.Mo
 
     asyncio.run(go())
     assert called == [1]
+
+
+def test_pilot_z_falls_back_to_compact_capsule_when_fewer_than_two_fusible(
+    demo: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tui = demo["tui"]
+    pinned = next(n.canonical_name for n in tui.lake.list_concepts() if n.pinned)
+    _inject(tui, pinned)
+    notes: list = []
+
+    async def go() -> None:
+        app = ContextPalaceApp(tui, refresh_seconds=0, theme_mode="dark")
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append((msg, kw)))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("b")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, BlocksScreen)
+            screen.target_key = next(w for w in screen.wells if w.agent_id == AGENT).key
+            await pilot.press("z")
+            await pilot.pause()
+            # Status message remains visible in the 120-col footer rather than being silently hidden
+            from context_palace.tui_app import get_theme
+
+            footer_txt = screen._footer(get_theme(screen.theme_name))
+            assert "Queued compact capsule" in tui.status_message
+            assert "Queued compact capsule" in footer_txt.plain
+            await pilot.press("Z")
+            await pilot.pause()
+
+    asyncio.run(go())
+    sess = tui.lake.get_agent_session(AGENT)
+    assert sess.metadata.get("pending_capsule_inject", {}).get("reason") == "compact_inject"
+    assert any("Queued compact capsule" in m for m, _ in notes)
+    assert any("Compaction:" in m and kw.get("severity") == "warning" for m, kw in notes)

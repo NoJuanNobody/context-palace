@@ -7,11 +7,12 @@ RelationEdges, AgentSessions, ConflictResolutionEvents, and time-travel snapshot
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from context_palace.models import (
     AgentSession,
@@ -43,6 +44,7 @@ class ContextLake:
 
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._fts_enabled: bool = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -139,6 +141,121 @@ class ContextLake:
             """
         )
         self._conn.commit()
+        self._init_fts()
+
+    def _init_fts(self) -> None:
+        """Initialize SQLite FTS5 virtual tables, sync triggers, and backfill pre-existing rows."""
+        try:
+            self._conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS concept_nodes_fts USING fts5(
+                    canonical_name,
+                    category,
+                    active_value,
+                    summary,
+                    content='concept_nodes',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_concept_nodes_fts_ai
+                AFTER INSERT ON concept_nodes BEGIN
+                    INSERT INTO concept_nodes_fts(rowid, canonical_name, category, active_value, summary)
+                    VALUES (new.rowid, new.canonical_name, new.category, new.active_value, new.summary);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_concept_nodes_fts_ad
+                AFTER DELETE ON concept_nodes BEGIN
+                    INSERT INTO concept_nodes_fts(concept_nodes_fts, rowid, canonical_name, category, active_value, summary)
+                    VALUES ('delete', old.rowid, old.canonical_name, old.category, old.active_value, old.summary);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_concept_nodes_fts_au
+                AFTER UPDATE OF canonical_name, category, active_value, summary ON concept_nodes BEGIN
+                    INSERT INTO concept_nodes_fts(concept_nodes_fts, rowid, canonical_name, category, active_value, summary)
+                    VALUES ('delete', old.rowid, old.canonical_name, old.category, old.active_value, old.summary);
+                    INSERT INTO concept_nodes_fts(rowid, canonical_name, category, active_value, summary)
+                    VALUES (new.rowid, new.canonical_name, new.category, new.active_value, new.summary);
+                END;
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS chat_turns_fts USING fts5(
+                    content,
+                    content='chat_turns',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_chat_turns_fts_ai
+                AFTER INSERT ON chat_turns BEGIN
+                    INSERT INTO chat_turns_fts(rowid, content)
+                    VALUES (new.rowid, new.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_chat_turns_fts_ad
+                AFTER DELETE ON chat_turns BEGIN
+                    INSERT INTO chat_turns_fts(chat_turns_fts, rowid, content)
+                    VALUES ('delete', old.rowid, old.content);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_chat_turns_fts_au
+                AFTER UPDATE OF content ON chat_turns BEGIN
+                    INSERT INTO chat_turns_fts(chat_turns_fts, rowid, content)
+                    VALUES ('delete', old.rowid, old.content);
+                    INSERT INTO chat_turns_fts(rowid, content)
+                    VALUES (new.rowid, new.content);
+                END;
+                """
+            )
+            node_count = int(self._conn.execute("SELECT COUNT(*) FROM concept_nodes").fetchone()[0])
+            fts_node_count = int(self._conn.execute("SELECT COUNT(*) FROM concept_nodes_fts_docsize").fetchone()[0])
+            if node_count != fts_node_count:
+                self._conn.execute("INSERT INTO concept_nodes_fts(concept_nodes_fts) VALUES ('rebuild')")
+
+            turn_count = int(self._conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0])
+            fts_turn_count = int(self._conn.execute("SELECT COUNT(*) FROM chat_turns_fts_docsize").fetchone()[0])
+            if turn_count != fts_turn_count:
+                self._conn.execute("INSERT INTO chat_turns_fts(chat_turns_fts) VALUES ('rebuild')")
+
+            self._conn.commit()
+            self._fts_enabled = True
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
+
+    def rebuild_fts_index(self) -> Dict[str, int]:
+        """Rebuild SQLite FTS5 indexes for concept_nodes and chat_turns."""
+        if not self._fts_enabled:
+            return {"concepts": 0, "turns": 0}
+        self._conn.execute("INSERT INTO concept_nodes_fts(concept_nodes_fts) VALUES ('rebuild')")
+        self._conn.execute("INSERT INTO chat_turns_fts(chat_turns_fts) VALUES ('rebuild')")
+        self._conn.commit()
+        concepts = int(self._conn.execute("SELECT COUNT(*) FROM concept_nodes_fts_docsize").fetchone()[0])
+        turns = int(self._conn.execute("SELECT COUNT(*) FROM chat_turns_fts_docsize").fetchone()[0])
+        return {"concepts": concepts, "turns": turns}
+
+    @staticmethod
+    def _fts_match_expression(query: str) -> str:
+        """Build a safe FTS5 MATCH query string from arbitrary natural-language or identifier input."""
+        raw = (query or "").strip()
+        if not raw:
+            return ""
+        # Split on non-alphanumeric separators (including underscore) plus CamelCase boundaries.
+        parts = re.findall(r"[A-Za-z0-9]+", raw)
+        tokens: List[str] = []
+        seen: set[str] = set()
+        for part in parts:
+            spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", part)
+            spaced = re.sub(r"([A-Z]{2,})([A-Z][a-z])", r"\1 \2", spaced)
+            subparts = spaced.split() or [part]
+            candidates = [part.lower()] + [sp.lower() for sp in subparts]
+            for tok in candidates:
+                if tok and tok not in seen:
+                    seen.add(tok)
+                    tokens.append(tok)
+        if not tokens:
+            return ""
+        # Use prefix expansion on tokens >= 3 chars so partial identifier stems still recall.
+        exprs = [f'"{tok}"*' if len(tok) >= 3 else f'"{tok}"' for tok in tokens]
+        return " OR ".join(exprs)
 
     def close(self) -> None:
         self._conn.close()
@@ -352,6 +469,94 @@ class ContextLake:
             tuple(params),
         ).fetchall()
         return [self._row_to_concept(r) for r in rows]
+
+    def search_concepts_with_scores(
+        self,
+        query: str,
+        limit: int = 20,
+        include_tombstoned: bool = False,
+        category: Optional[str] = None,
+    ) -> List[Tuple[ConceptNode, float]]:
+        """Search ConceptNodes using SQLite FTS5 BM25 ranking, returning (ConceptNode, bm25_score)."""
+        q = (query or "").strip()
+        lim = max(1, int(limit))
+        if not q:
+            return [
+                (n, 1.0 if n.pinned else 0.5)
+                for n in self.list_concepts(include_tombstoned=include_tombstoned, category=category)[:lim]
+            ]
+
+        fts_expr = self._fts_match_expression(q)
+        if self._fts_enabled and fts_expr:
+            clauses = ["concept_nodes_fts MATCH ?"]
+            params: List[Any] = [fts_expr]
+            if not include_tombstoned:
+                clauses.append("c.tombstoned = 0")
+            if category:
+                clauses.append("LOWER(c.category) = LOWER(?)")
+                params.append(category.strip())
+            params.append(lim)
+            where_sql = " AND ".join(clauses)
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT c.*, bm25(concept_nodes_fts, 4.0, 1.5, 2.0, 1.0) AS fts_bm25
+                    FROM concept_nodes_fts
+                    JOIN concept_nodes AS c ON c.rowid = concept_nodes_fts.rowid
+                    WHERE {where_sql}
+                    ORDER BY fts_bm25 ASC, c.pinned DESC, c.confidence DESC, c.updated_at DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+                if rows:
+                    q_lower = q.lower()
+                    results: List[Tuple[ConceptNode, float]] = []
+                    for r in rows:
+                        node = self._row_to_concept(r)
+                        raw_bm25 = float(r["fts_bm25"])
+                        score = max(1e-6, -raw_bm25)
+                        if q_lower == node.canonical_name.lower():
+                            score += 0.25
+                        results.append((node, round(score, 6)))
+                    return results
+            except sqlite3.OperationalError:
+                pass
+
+        # Substring fallback (also handles pure-punctuation queries or FTS-disabled builds)
+        q_lower = q.lower()
+        candidates = self.list_concepts(include_tombstoned=include_tombstoned, category=category)
+        scored_fallback: List[Tuple[ConceptNode, float]] = []
+        for node in candidates:
+            if (
+                q_lower in node.canonical_name.lower()
+                or q_lower in node.category.lower()
+                or q_lower in node.active_value.lower()
+                or q_lower in node.summary.lower()
+                or q_lower in node.node_id.lower()
+            ):
+                bonus = 2.0 if q_lower in node.canonical_name.lower() else 1.0
+                scored_fallback.append((node, bonus))
+        scored_fallback.sort(key=lambda item: (item[1], item[0].pinned, item[0].updated_at), reverse=True)
+        return scored_fallback[:lim]
+
+    def search_concepts(
+        self,
+        query: str,
+        limit: int = 20,
+        include_tombstoned: bool = False,
+        category: Optional[str] = None,
+    ) -> List[ConceptNode]:
+        """Search ConceptNodes via SQLite FTS5 BM25 ranking."""
+        return [
+            node
+            for node, _ in self.search_concepts_with_scores(
+                query=query,
+                limit=limit,
+                include_tombstoned=include_tombstoned,
+                category=category,
+            )
+        ]
 
     def update_concept(
         self,
@@ -1015,3 +1220,63 @@ class ContextLake:
             hi = min(len(entries), focus_i + window + 1)
             return entries[lo:hi]
         return entries
+
+    def search_chat_turns(
+        self,
+        query: str,
+        limit: int = 20,
+        agent_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Search stored conversational turns using SQLite FTS5 BM25 ranking."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        lim = max(1, int(limit))
+        fts_expr = self._fts_match_expression(q)
+        if self._fts_enabled and fts_expr:
+            clauses = ["chat_turns_fts MATCH ?"]
+            params: List[Any] = [fts_expr]
+            if agent_id:
+                clauses.append("ct.agent_id = ?")
+                params.append(agent_id.strip())
+            params.append(lim)
+            where_sql = " AND ".join(clauses)
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT ct.*, bm25(chat_turns_fts) AS fts_bm25
+                    FROM chat_turns_fts
+                    JOIN chat_turns AS ct ON ct.rowid = chat_turns_fts.rowid
+                    WHERE {where_sql}
+                    ORDER BY fts_bm25 ASC, ct.timestamp DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+                if rows:
+                    out: List[Dict[str, Any]] = []
+                    for r in rows:
+                        item = self._row_to_chat_turn(r)
+                        item["bm25_score"] = round(max(1e-6, -float(r["fts_bm25"])), 6)
+                        out.append(item)
+                    return out
+            except sqlite3.OperationalError:
+                pass
+
+        # Fallback scan if FTS5 is unavailable or pure punctuation query
+        clauses = ["LOWER(content) LIKE ?"]
+        params = [f"%{q.lower()}%"]
+        if agent_id:
+            clauses.append("agent_id = ?")
+            params.append(agent_id.strip())
+        params.append(lim)
+        rows = self._conn.execute(
+            f"SELECT * FROM chat_turns WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = self._row_to_chat_turn(r)
+            item["bm25_score"] = 1.0
+            out.append(item)
+        return out

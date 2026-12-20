@@ -34,9 +34,10 @@ def test_agy_hook_session_start_injects_capsule(tmp_path: Path) -> None:
     assert "injectSteps" in resp
     assert len(resp["injectSteps"]) == 1
     sys_msg = resp["injectSteps"][0]["systemMessage"]
+    assert "metadata" not in sys_msg
     assert "federated_memory_topology" in sys_msg["systemMessage"]
-    assert "Context Palace Attached" in sys_msg["metadata"]["user_markdown"]
-    assert "gemini-4-argon" in sys_msg["metadata"]["user_markdown"]
+    assert "Context Palace Attached" in sys_msg["systemMessage"]
+    assert "gemini-4-argon" in sys_msg["systemMessage"]
 
 
 def test_agy_hook_pre_invocation_compaction_warning(tmp_path: Path) -> None:
@@ -67,7 +68,9 @@ def test_agy_hook_pre_invocation_compaction_warning(tmp_path: Path) -> None:
     }
     resp = handle_agy_hook_payload(payload, db_path=db_path)
     assert len(resp["injectSteps"]) == 1
-    assert "Compaction Alert" in resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+    sys_msg = resp["injectSteps"][0]["systemMessage"]
+    assert "metadata" not in sys_msg
+    assert "Compaction Alert" in sys_msg["systemMessage"]
 
 
 def test_agy_hook_post_invocation_extracts_transcript_deltas(tmp_path: Path) -> None:

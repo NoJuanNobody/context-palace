@@ -132,17 +132,25 @@ def _prepare_capsule_delivery(
     if not (is_start_event or pending is not None or session.needs_compaction or sidecar_is_fresh or has_injected_list):
         return None
 
+    pending_digest = str((pending or {}).get("digest") or "")
+    pending_matches_sidecar = bool(
+        not is_start_event
+        and pending is not None
+        and sidecar_block
+        and (not pending_digest or pending_digest == sidecar_digest)
+    )
     effective_query = (
-        task_query
-        or str((pending or {}).get("query") or "")
+        str((pending or {}).get("query") or "")
+        or task_query
         or ("architecture constraint pinned" if is_start_event else "")
     )
     use_external_sidecar = bool(
         not is_start_event
-        and sidecar_is_fresh
-        and pending is None
-        and not has_injected_list
         and not session.needs_compaction
+        and (
+            pending_matches_sidecar
+            or (sidecar_is_fresh and pending is None and not has_injected_list)
+        )
     )
 
     if use_external_sidecar and sidecar_block:
@@ -230,6 +238,11 @@ def _ingest_transcript_if_present(
         lake.delete_agent_session(session.agent_id)
 
 
+def _build_system_message_step(text: str) -> Dict[str, Any]:
+    """Build an Antigravity injectStep without `metadata` (string map values panic `utils.scrubMessage`)."""
+    return {"systemMessage": {"systemMessage": text}}
+
+
 def handle_agy_hook_payload(
     payload: Dict[str, Any],
     db_path: Optional[str] = None,
@@ -272,21 +285,14 @@ def handle_agy_hook_payload(
         )
         if delivery is None:
             return {}
-        user_md = (
-            f"**Context Palace Attached** (`{session.model_id}` | "
+        header = (
+            f"[Context Palace Attached] (`{session.model_id}` | "
             f"`{session.used_tokens:,} / {session.max_context_tokens:,}` tokens | "
             f"`{delivery['fact_count']}` active facts injected)"
         )
         return {
             "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": delivery["markdown"],
-                        "metadata": {
-                            "user_markdown": user_md,
-                        },
-                    }
-                }
+                _build_system_message_step(f"{header}\n{delivery['markdown']}"),
             ]
         }
 
@@ -302,31 +308,21 @@ def handle_agy_hook_payload(
         if delivery is not None:
             if session.needs_compaction:
                 msg = (
-                    f"[Context Palace Alert] Session `{session.agent_id}` on `{session.model_id}` "
+                    f"[Context Palace Compaction Alert] Session `{session.agent_id}` on `{session.model_id}` "
                     f"is at {session.utilization_pct:.1f}% context capacity "
-                    f"({session.used_tokens:,}/{session.max_context_tokens:,} tokens).\n"
+                    f"({session.used_tokens:,}/{session.max_context_tokens:,} tokens; "
+                    f"{session.remaining_headroom:,} headroom left).\n"
                     f"{delivery['markdown']}"
                 )
-                user_md = (
-                    f"⚠️ **Context Palace Compaction Alert**: `{session.utilization_pct:.1f}%` "
-                    f"of `{session.model_id}` window used (`{session.remaining_headroom:,}` headroom left)."
-                )
             else:
-                msg = f"[Context Palace Capsule Push] ({delivery['reason']})\n{delivery['markdown']}"
-                user_md = (
-                    f"💉 **Context Palace Capsule Injected** (`{delivery['fact_count']}` facts · "
-                    f"`{delivery['capsule_tokens']:,}` tok · `{delivery['reason']}`)"
+                msg = (
+                    f"[Context Palace Capsule Injected] (`{delivery['fact_count']}` facts · "
+                    f"`{delivery['capsule_tokens']:,}` tok · `{delivery['reason']}`)\n"
+                    f"{delivery['markdown']}"
                 )
             return {
                 "injectSteps": [
-                    {
-                        "systemMessage": {
-                            "systemMessage": msg,
-                            "metadata": {
-                                "user_markdown": user_md,
-                            },
-                        }
-                    }
+                    _build_system_message_step(msg),
                 ],
                 "terminationBehavior": "",
             }
